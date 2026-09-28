@@ -24,6 +24,9 @@ pub const RenderOptions = struct {
     /// look boxy on fonts that weren't authored/tested against it. Turn it
     /// on for content actually hinted for v35, or to match FreeType.
     hint_glyf: bool = false,
+    /// Synthetic bold: `FT_GlyphSlot_Embolden` on outline glyphs. The
+    /// matching advance change is `rasterization.emboldenUnits`.
+    embolden: bool = false,
 };
 
 /// `renderGlyph`'s result: the rasterized bitmap plus which family of
@@ -163,6 +166,8 @@ pub const Renderer = struct {
     /// mismatched font (stale cache entry, wrong fallback pairing upstream)
     /// that would otherwise read past `loca`/a charstring offset array.
     num_glyphs: u16,
+    /// Outline embolden strength, F26Dot6; 0 when off.
+    embolden: i32 = 0,
 
     pub fn init(
         state_allocator: std.mem.Allocator,
@@ -270,6 +275,7 @@ pub const Renderer = struct {
         // Pixels the sweep never reaches stay 0, so the table must fix 0.
         std.debug.assert(self.coverage_lut[0] == 0);
         self.vary = self.gvar_header != null and anyNonDefault(normalized);
+        self.embolden = if (options.embolden) rasterization.emboldenStrength(ppem) else 0;
 
         if (options.hint_glyf and self.glyf_data != null and ppem < glyf_hinting_ppem_threshold and !self.vary) {
             if (self.glyf_interp == null) self.glyf_interp = try hinting.Interpreter.init(state_allocator, self.hinting_limits);
@@ -383,6 +389,7 @@ pub const Renderer = struct {
                     units_per_em,
                     self.ppem,
                     phase,
+                    self.embolden,
                     want_pixels,
                     self.coverage_lut,
                 );
@@ -407,18 +414,18 @@ pub const Renderer = struct {
             );
             defer scratch_allocator.free(outline.points);
             defer scratch_allocator.free(outline.end_points_of_contours);
-            return rasterization.rasterizeTrueTypeGlyfOutline(scratch_allocator, output_allocator, outline, units_per_em, self.ppem, phase, want_pixels, self.coverage_lut);
+            return rasterization.rasterizeTrueTypeGlyfOutline(scratch_allocator, output_allocator, outline, units_per_em, self.ppem, phase, self.embolden, want_pixels, self.coverage_lut);
         } else if (self.cff_context) |ctx| {
             if (self.ppem < cff_hinting_ppem_threshold) {
-                return rasterization.rasterizeCffOutlineHintedWithContext(scratch_allocator, output_allocator, ctx, glyph_id, units_per_em, self.ppem, phase, true, want_pixels, self.coverage_lut);
+                return rasterization.rasterizeCffOutlineHintedWithContext(scratch_allocator, output_allocator, ctx, glyph_id, units_per_em, self.ppem, phase, self.embolden, true, want_pixels, self.coverage_lut);
             }
             const outline = try ctx.outline(scratch_allocator, glyph_id);
             defer scratch_allocator.free(outline.segments);
-            return rasterization.rasterizeCffOutline(scratch_allocator, output_allocator, outline, units_per_em, self.ppem, phase, want_pixels, self.coverage_lut);
+            return rasterization.rasterizeCffOutline(scratch_allocator, output_allocator, outline, units_per_em, self.ppem, phase, self.embolden, want_pixels, self.coverage_lut);
         } else if (self.cff2_data) |cff2_table| {
             const outline = try parsing.Table.cff2.outline(scratch_allocator, cff2_table, glyph_id);
             defer scratch_allocator.free(outline.segments);
-            return rasterization.rasterizeCffOutline(scratch_allocator, output_allocator, outline, units_per_em, self.ppem, phase, want_pixels, self.coverage_lut);
+            return rasterization.rasterizeCffOutline(scratch_allocator, output_allocator, outline, units_per_em, self.ppem, phase, self.embolden, want_pixels, self.coverage_lut);
         } else {
             return error.InvalidTableFormat;
         }

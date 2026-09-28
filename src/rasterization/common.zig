@@ -177,6 +177,207 @@ pub fn scaleCffPoint(p: parsing.Table.cff.Point, scale: i32, phase: SubpixelOffs
     return .{ .x = ftMulFix(p.x, scale) + phase.x, .y = ftMulFix(p.y, scale) + phase.y };
 }
 
+/// `FT_GlyphSlot_Embolden`'s strength for `ppem`, F26Dot6. The same value
+/// widens the advance and raises the top.
+pub fn emboldenStrength(ppem: f32) i32 {
+    const x_ppem: i64 = @intFromFloat(std.math.clamp(@round(ppem), 0, std.math.maxInt(u16)));
+    return @intCast(@divTrunc(x_ppem * 0x0AAA, 1024));
+}
+
+/// `emboldenStrength` in font units, independent of size: hb's synthetic
+/// bold adds it to every nonzero advance.
+pub fn emboldenUnits(units_per_em: u16) i32 {
+    return @intCast(@divTrunc(@as(i64, units_per_em) * 0x0AAA + 0x8000, 0x10000));
+}
+
+const Orientation = enum { truetype, postscript, none };
+
+/// `FT_Outline_Get_Orientation`, 64-bit shoelace over the control polygon.
+fn outlineOrientation(comptime P: type, points: []P, contour_ends: anytype) Orientation {
+    var area: i64 = 0;
+    var first: usize = 0;
+    for (contour_ends) |end| {
+        const last: usize = end;
+        defer first = last + 1;
+        if (last < first or last >= points.len) continue;
+        var prev = pointRef(P, &points[last]).*;
+        for (points[first .. last + 1]) |*point| {
+            const cur = pointRef(P, point).*;
+            area +%= (@as(i64, cur.y) - prev.y) *% (@as(i64, cur.x) + prev.x);
+            prev = cur;
+        }
+    }
+    if (area > 0) return .postscript;
+    if (area < 0) return .truetype;
+    return .none;
+}
+
+fn pointRef(comptime P: type, point: *P) *IPoint {
+    return switch (P) {
+        IPoint => point,
+        ScaledPoint => &point.p,
+        *IPoint => point.*,
+        else => @compileError("unsupported point type"),
+    };
+}
+
+/// `FT_MulFix` on `FT_Long`.
+fn mulFix64(a: i64, b: i64) i64 {
+    const product = @as(i128, a) * b;
+    return @intCast((product + 0x8000 + (product >> 127)) >> 16);
+}
+
+/// `FT_MulDiv`: `round(a * b / c)` with the sign of `a * b * c`.
+fn mulDiv64(a: i64, b: i64, c: i64) i64 {
+    const negative = ((a < 0) != (b < 0)) != (c < 0);
+    const ua: u128 = @abs(a);
+    const ub: u128 = @abs(b);
+    const uc: u128 = @abs(c);
+    const d: i64 = if (uc > 0) @truncate(@as(i128, @bitCast((ua * ub + (uc >> 1)) / uc))) else 0x7FFFFFFF;
+    return if (negative) -%d else d;
+}
+
+const Vector = struct { x: i32, y: i32 };
+
+/// `FT_Vector_NormLen`: scales `v` to unit length in 16.16 and returns its
+/// original length.
+fn vectorNormLen(v: *Vector) u32 {
+    var x: u32 = @abs(v.x);
+    var y: u32 = @abs(v.y);
+    const sx: i32 = if (v.x < 0) -1 else 1;
+    const sy: i32 = if (v.y < 0) -1 else 1;
+
+    if (x == 0) {
+        if (y > 0) v.y = sy * 0x10000;
+        return y;
+    } else if (y == 0) {
+        if (x > 0) v.x = sx * 0x10000;
+        return x;
+    }
+
+    var l: u32 = if (x > y) x + (y >> 1) else y + (x >> 1);
+    var shift: i32 = 31 - @as(i32, 31 - @clz(l));
+    shift -= 15 + @as(i32, @intFromBool(l >= (@as(u32, 0xAAAAAAAA) >> @intCast(shift))));
+
+    if (shift > 0) {
+        x <<= @intCast(shift);
+        y <<= @intCast(shift);
+        l = if (x > y) x + (y >> 1) else y + (x >> 1);
+    } else {
+        x >>= @intCast(-shift);
+        y >>= @intCast(-shift);
+        l >>= @intCast(-shift);
+    }
+
+    var b: i32 = 0x10000 - @as(i32, @bitCast(l));
+    const x_: i32 = @bitCast(x);
+    const y_: i32 = @bitCast(y);
+    var u: u32 = undefined;
+    var w: u32 = undefined;
+    while (true) {
+        u = @bitCast(x_ +% ((x_ *% b) >> 16));
+        w = @bitCast(y_ +% ((y_ *% b) >> 16));
+        var z: i32 = @divTrunc(-%@as(i32, @bitCast(u *% u +% w *% w)), 0x200);
+        z = @divTrunc(z *% ((0x10000 + b) >> 8), 0x10000);
+        b += z;
+        if (z <= 0) break;
+    }
+
+    v.x = if (sx < 0) -%@as(i32, @bitCast(u)) else @bitCast(u);
+    v.y = if (sy < 0) -%@as(i32, @bitCast(w)) else @bitCast(w);
+
+    l = @bitCast(0x10000 +% @divTrunc(@as(i32, @bitCast(u *% x +% w *% y)), 0x10000));
+    if (shift > 0) {
+        l = (l + (@as(u32, 1) << @intCast(shift - 1))) >> @intCast(shift);
+    } else {
+        l <<= @intCast(-shift);
+    }
+    return l;
+}
+
+/// `FT_Outline_EmboldenXY` over F26Dot6 `points`: each contour grows by
+/// `xstrength`/`ystrength` total, left and bottom edges held in place.
+pub fn emboldenOutline(comptime P: type, points: []P, contour_ends: anytype, xstrength_total: i32, ystrength_total: i32) void {
+    const xstrength: i64 = @divTrunc(xstrength_total, 2);
+    const ystrength: i64 = @divTrunc(ystrength_total, 2);
+    if (xstrength == 0 and ystrength == 0) return;
+
+    const orientation = outlineOrientation(P, points, contour_ends);
+    if (orientation == .none) return;
+
+    var first: usize = 0;
+    for (contour_ends) |end| {
+        const last: usize = end;
+        defer first = last + 1;
+        if (last < first or last >= points.len) continue;
+
+        var in: Vector = .{ .x = 0, .y = 0 };
+        var out: Vector = undefined;
+        var anchor: Vector = .{ .x = 0, .y = 0 };
+        var l_in: i64 = 0;
+        var l_out: i64 = 0;
+        var l_anchor: i64 = 0;
+
+        // j cycles through the points; i advances only when points are
+        // moved; anchor k marks the first moved point.
+        var i: usize = last;
+        var j: usize = first;
+        var k: ?usize = null;
+        while (j != i and (k == null or i != k.?)) : (j = if (j < last) j + 1 else first) {
+            if (k == null or j != k.?) {
+                const pj = pointRef(P, &points[j]).*;
+                const pi = pointRef(P, &points[i]).*;
+                out = .{ .x = pj.x -% pi.x, .y = pj.y -% pi.y };
+                l_out = vectorNormLen(&out);
+                if (l_out == 0) continue;
+            } else {
+                out = anchor;
+                l_out = l_anchor;
+            }
+
+            if (l_in != 0) {
+                if (k == null) {
+                    k = i;
+                    anchor = in;
+                    l_anchor = l_in;
+                }
+
+                var d: i64 = mulFix64(in.x, out.x) + mulFix64(in.y, out.y);
+                var shift_x: i64 = 0;
+                var shift_y: i64 = 0;
+
+                // shift only if turn is less than ~160 degrees
+                if (d > -0xF000) {
+                    d += 0x10000;
+
+                    shift_x = @as(i64, in.y) + out.y;
+                    shift_y = @as(i64, in.x) + out.x;
+                    if (orientation == .truetype) shift_x = -shift_x else shift_y = -shift_y;
+
+                    var q: i64 = mulFix64(out.x, in.y) - mulFix64(out.y, in.x);
+                    if (orientation == .truetype) q = -q;
+
+                    const l = @min(l_in, l_out);
+
+                    shift_x = if (mulFix64(xstrength, q) <= mulFix64(l, d)) mulDiv64(shift_x, xstrength, d) else mulDiv64(shift_x, l, q);
+                    shift_y = if (mulFix64(ystrength, q) <= mulFix64(l, d)) mulDiv64(shift_y, ystrength, d) else mulDiv64(shift_y, l, q);
+                }
+
+                while (i != j) : (i = if (i < last) i + 1 else first) {
+                    const point = pointRef(P, &points[i]);
+                    point.x = std.math.lossyCast(i32, @as(i64, point.x) + xstrength + shift_x);
+                    point.y = std.math.lossyCast(i32, @as(i64, point.y) + ystrength + shift_y);
+                }
+            } else {
+                i = j;
+            }
+
+            in = out;
+            l_in = l_out;
+        }
+    }
+}
+
 /// FreeType's raster caps glyphs at 16384px per side; past that a bitmap is
 /// certainly the product of a corrupt outline (or of hinting bytecode driving
 /// a point near maxInt(i32)), not something anyone wants drawn.
@@ -219,9 +420,12 @@ pub fn renderScaledPoints(
     output_allocator: std.mem.Allocator,
     points: []ScaledPoint,
     end_points_of_contours: []const u16,
+    embolden: i32,
     want_pixels: bool,
     coverage_lut: ?*const [256]u8,
 ) RasterizeError!Bitmap8bit {
+    emboldenOutline(ScaledPoint, points, end_points_of_contours, embolden, embolden);
+
     var cbox_min_x: i32 = std.math.maxInt(i32);
     var cbox_min_y: i32 = std.math.maxInt(i32);
     var cbox_max_x: i32 = std.math.minInt(i32);
@@ -273,7 +477,9 @@ pub fn renderScaledPoints(
 /// and sweeps them into an AA coverage bitmap — the CFF/cubic analogue of
 /// `renderScaledPoints`, shared by `rasterizeCff` and `rasterizeCffHinted`
 /// once each has produced its own scaled segment list.
-pub fn renderScaledCffSegments(scratch_allocator: std.mem.Allocator, output_allocator: std.mem.Allocator, segments: []IScaledCffSegment, want_pixels: bool, coverage_lut: ?*const [256]u8) RasterizeError!Bitmap8bit {
+pub fn renderScaledCffSegments(scratch_allocator: std.mem.Allocator, output_allocator: std.mem.Allocator, segments: []IScaledCffSegment, embolden: i32, want_pixels: bool, coverage_lut: ?*const [256]u8) RasterizeError!Bitmap8bit {
+    if (embolden != 0) try emboldenCffSegments(scratch_allocator, segments, embolden);
+
     var cbox_min_x: i32 = std.math.maxInt(i32);
     var cbox_min_y: i32 = std.math.maxInt(i32);
     var cbox_max_x: i32 = std.math.minInt(i32);
@@ -329,6 +535,53 @@ pub fn renderScaledCffSegments(scratch_allocator: std.mem.Allocator, output_allo
         .top = y_max_px,
         .pixels_row_major = pixels,
     };
+}
+
+/// Views the segments as FreeType's outline (every on- and off-curve point,
+/// one contour per `move_to`) so `emboldenOutline` moves them in place.
+fn emboldenCffSegments(scratch_allocator: std.mem.Allocator, segments: []IScaledCffSegment, embolden: i32) RasterizeError!void {
+    var point_count: usize = 0;
+    var contour_count: usize = 0;
+    for (segments) |segment| switch (segment) {
+        .move_to => {
+            point_count += 1;
+            contour_count += 1;
+        },
+        .line_to => point_count += 1,
+        .curve_to => point_count += 3,
+    };
+    if (contour_count == 0 or segments[0] != .move_to) return;
+
+    const points = try scratch_allocator.alloc(*IPoint, point_count);
+    defer scratch_allocator.free(points);
+    const contour_ends = try scratch_allocator.alloc(u32, contour_count);
+    defer scratch_allocator.free(contour_ends);
+
+    var n: usize = 0;
+    var c: usize = 0;
+    for (segments) |*segment| switch (segment.*) {
+        .move_to => |*p| {
+            if (n > 0) {
+                contour_ends[c] = @intCast(n - 1);
+                c += 1;
+            }
+            points[n] = p;
+            n += 1;
+        },
+        .line_to => |*p| {
+            points[n] = p;
+            n += 1;
+        },
+        .curve_to => |*curve| {
+            points[n] = &curve.c1;
+            points[n + 1] = &curve.c2;
+            points[n + 2] = &curve.to;
+            n += 3;
+        },
+    };
+    contour_ends[c] = @intCast(n - 1);
+
+    emboldenOutline(*IPoint, points, contour_ends, embolden, embolden);
 }
 
 fn trackBox(p: IPoint, min_x: *i32, min_y: *i32, max_x: *i32, max_y: *i32) void {

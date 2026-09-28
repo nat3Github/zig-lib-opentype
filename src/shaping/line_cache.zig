@@ -648,6 +648,8 @@ pub fn Cache(comptime FontKey: type) type {
         ///   hasFont(key: FontKey) bool
         ///   toPixels(key: FontKey, font_units: i32) f32
         ///   noteMissingCoverage(state_gpa, cp: u21) void
+        /// and optionally:
+        ///   emboldenUnits(key: FontKey) i32 (synthetic bold advance, font units)
         pub fn shapeLine(
             self: *Self,
             output: std.mem.Allocator,
@@ -787,6 +789,18 @@ pub fn Cache(comptime FontKey: type) type {
                     if (indexOfKey(used_keys.items, key) != null) continue;
                     _ = provider.ensureFont(state_gpa, key) catch {};
                     try used_keys.append(output, key);
+                }
+
+                // hb's synthetic bold: every nonzero advance widens by the
+                // outline's embolden strength.
+                if (@hasDecl(@TypeOf(provider), "emboldenUnits")) {
+                    for (segments.items) |seg| {
+                        const strength = provider.emboldenUnits(keys_list.items[seg.font_index]);
+                        if (strength == 0) continue;
+                        for (result.pos.items[seg.glyph_start..seg.glyph_end]) |*pos| {
+                            if (pos.x_advance != 0) pos.x_advance += strength;
+                        }
+                    }
                 }
 
                 if (has_tab) applyTabStops(&result, provider, fonts_list.items, keys_list.items, segments.items, decoded.codepoints, style);

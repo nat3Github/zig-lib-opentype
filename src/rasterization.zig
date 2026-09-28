@@ -28,6 +28,8 @@ pub const cff_hint = @import("rasterization/cff_hints.zig");
 
 pub const ftMulFix = common.ftMulFix;
 pub const ftDivFix = common.ftDivFix;
+pub const emboldenStrength = common.emboldenStrength;
+pub const emboldenUnits = common.emboldenUnits;
 
 pub const CoverageContrast = mask_gamma.CoverageContrast;
 
@@ -81,6 +83,7 @@ pub fn rasterizeCffOutline(
     units_per_em: u16,
     ppem: f32,
     phase: SubpixelOffset,
+    embolden: i32,
     want_pixels: bool,
     coverage_lut: ?*const [256]u8,
 ) RasterizeError!Bitmap8bit {
@@ -128,7 +131,7 @@ pub fn rasterizeCffOutline(
         }
     }
 
-    return common.renderScaledCffSegments(alloc, output_allocator, scaled, want_pixels, coverage_lut);
+    return common.renderScaledCffSegments(alloc, output_allocator, scaled, embolden, want_pixels, coverage_lut);
 }
 
 pub const CffHintError = RasterizeError || cff_hint.interp.InterpError || parsing.Font.ParseError;
@@ -149,11 +152,12 @@ pub fn rasterizeCffOutlineHinted(
     units_per_em: u16,
     ppem: f32,
     phase: SubpixelOffset,
+    embolden: i32,
     darken: bool,
     want_pixels: bool,
 ) CffHintError!Bitmap8bit {
     var ctx = try parsing.Table.cff.Context.init(cff_data);
-    return rasterizeCffOutlineHintedWithContext(alloc, output_allocator, &ctx, glyph_id, units_per_em, ppem, phase, darken, want_pixels, null);
+    return rasterizeCffOutlineHintedWithContext(alloc, output_allocator, &ctx, glyph_id, units_per_em, ppem, phase, embolden, darken, want_pixels, null);
 }
 
 /// Like `rasterizeCffOutlineHinted`, but reuses a caller-owned per-font CFF
@@ -166,6 +170,7 @@ pub fn rasterizeCffOutlineHintedWithContext(
     units_per_em: u16,
     ppem: f32,
     phase: SubpixelOffset,
+    embolden: i32,
     darken: bool,
     want_pixels: bool,
     coverage_lut: ?*const [256]u8,
@@ -202,7 +207,7 @@ pub fn rasterizeCffOutlineHintedWithContext(
         };
     }
 
-    return common.renderScaledCffSegments(alloc, output_allocator, scaled, want_pixels, coverage_lut);
+    return common.renderScaledCffSegments(alloc, output_allocator, scaled, embolden, want_pixels, coverage_lut);
 }
 
 pub fn rasterizeTrueTypeGlyfOutline(
@@ -212,6 +217,7 @@ pub fn rasterizeTrueTypeGlyfOutline(
     units_per_em: u16,
     ppem: f32,
     phase: SubpixelOffset,
+    embolden: i32,
     want_pixels: bool,
     coverage_lut: ?*const [256]u8,
 ) RasterizeError!Bitmap8bit {
@@ -229,7 +235,7 @@ pub fn rasterizeTrueTypeGlyfOutline(
         scaled_points[i] = .{ .p = .{ .x = sx, .y = sy }, .on = pt.on_curve };
     }
 
-    return common.renderScaledPoints(alloc, output_allocator, scaled_points, outline.end_points_of_contours, want_pixels, coverage_lut);
+    return common.renderScaledPoints(alloc, output_allocator, scaled_points, outline.end_points_of_contours, embolden, want_pixels, coverage_lut);
 }
 
 pub const HintError = RasterizeError || hinting.Error || parsing.Font.ParseError;
@@ -521,6 +527,7 @@ pub fn rasterizeGlyfHinted(
     units_per_em: u16,
     ppem: f32,
     phase: SubpixelOffset,
+    embolden: i32,
     want_pixels: bool,
     coverage_lut: ?*const [256]u8,
 ) HintError!Bitmap8bit {
@@ -556,7 +563,7 @@ pub fn rasterizeGlyfHinted(
         scaled_point.* = .{ .p = .{ .x = p.x - pp1_x, .y = p.y }, .on = (tag & hinting.on_curve) != 0 };
     }
 
-    return common.renderScaledPoints(alloc, output_allocator, scaled_points, hinted.contours.items, want_pixels, coverage_lut);
+    return common.renderScaledPoints(alloc, output_allocator, scaled_points, hinted.contours.items, embolden, want_pixels, coverage_lut);
 }
 
 pub const VerticalOrigin = struct {
