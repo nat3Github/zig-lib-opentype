@@ -1,8 +1,14 @@
 const std = @import("std");
+const root = @import("root.zig");
+const unicode = @import("unicode.zig");
+
+const Bidi = unicode.Bidi;
 
 /// Which side of a byte offset the caret belongs to where the characters on
 /// either side of it are drawn apart (a wrap point, a level-run boundary).
 pub const Affinity = enum { before, after };
+
+pub const Caret = struct { byte: usize, affinity: Affinity };
 
 /// One place the caret can sit on a placed line, and where that is on
 /// screen. `rtl` is the direction of the run it belongs to, which decides
@@ -156,4 +162,455 @@ pub fn contextHead(text: []const u8) []const u8 {
 pub fn stickyBoundary(before: []const u8, after: []const u8) bool {
     if (before.len == 0 or after.len == 0) return false;
     return !std.ascii.isWhitespace(before[before.len - 1]) and !std.ascii.isWhitespace(after[0]);
+}
+
+/// CSS `text-align`; `.start` and `.end` follow the paragraph direction.
+pub const Align = enum {
+    start,
+    end,
+    left,
+    right,
+    center,
+
+    /// Share of a line's free space that goes before it: 0 left, 1 right.
+    pub fn factor(self: Align, paragraph_rtl: bool) f32 {
+        return switch (self) {
+            .left => 0,
+            .right => 1,
+            .center => 0.5,
+            .start => if (paragraph_rtl) 1 else 0,
+            .end => if (paragraph_rtl) 0 else 1,
+        };
+    }
+};
+
+/// CSS `line-break`, `word-break` and `overflow-wrap` for picking where a
+/// line that ran out of width wraps.
+pub const Wrap = struct {
+    strictness: root.LineBreakStrictness = .strict,
+    word_break: root.WordBreakMode = .normal,
+    /// `overflow-wrap: anywhere`: an over-long word breaks between
+    /// characters instead of overflowing whole.
+    anywhere: bool = true,
+
+    pub const Point = struct {
+        /// Bytes the line takes.
+        end: usize,
+        /// Bytes that are drawn: `end` less a trailing hard break and hanging spaces.
+        ink_end: usize,
+        /// No break opportunity: the word runs past the width to its end.
+        overflow: bool = false,
+    };
+
+    /// Where `text` wraps when only its first `fits` bytes fit, or null to
+    /// break between characters at `fits`.
+    pub fn point(self: Wrap, scratch: std.mem.Allocator, text: []const u8, fits: usize) ?Point {
+        // Spaces past the width hang (CSS white-space: normal) and UAX #14 only
+        // breaks after them, so search from past the run. Only U+0020 hangs.
+        var hang_end = fits;
+        while (hang_end < text.len and text[hang_end] == ' ') hang_end += 1;
+        if (root.firstHardBreak(text[hang_end..])) |hb| {
+            if (hb.start == 0) hang_end += hb.len;
+        }
+        // `+ 1` decodes the codepoint at `hang_end`, so a break right at
+        // `hang_end` isn't discarded as the window-edge eot.
+        const found = if (hang_end == text.len) text.len else root.lastLineBreakOpportunity(scratch, text, hang_end + 1, self.strictness, self.word_break);
+        if (found) |end| {
+            var ink_end = end - root.trailingHardBreakLen(text[0..end]);
+            while (ink_end > 0 and text[ink_end - 1] == ' ') ink_end -= 1;
+            if (ink_end == 0) ink_end = end;
+            return .{ .end = end, .ink_end = ink_end };
+        }
+        if (self.anywhere) return null;
+        const end = root.nextLineBreakOpportunity(scratch, text, fits, self.strictness, self.word_break) orelse text.len;
+        return .{ .end = end, .ink_end = end, .overflow = true };
+    }
+
+    /// The break opportunity before `end`, if one leaves the line non-empty.
+    pub fn previous(self: Wrap, scratch: std.mem.Allocator, text: []const u8, end: usize) ?usize {
+        const prev = root.lastLineBreakOpportunity(scratch, text, end, self.strictness, self.word_break) orelse return null;
+        if (prev == 0 or prev >= end) return null;
+        return prev;
+    }
+};
+
+/// Byte length of the widest grapheme-aligned logical prefix of `text` that
+/// fits `max_width` with an ellipsis `ellipsis_width` wide after it.
+/// `measure.fit(text, width)` is how many bytes of `text` shaped whole fit
+/// `width`; `measure.width(text)` is `text` shaped alone.
+pub fn ellipsisCut(text: []const u8, max_width: f32, ellipsis_width: f32, measure: anytype) usize {
+    const end = measure.fit(text, max_width - ellipsis_width);
+    var cut: usize = 0;
+    while (cut < end) {
+        const next = unicode.nextGraphemeBoundary(text, cut);
+        if (next > end) break;
+        cut = next;
+    }
+    // The walk above measured inside the whole line's shape; the prefix is
+    // drawn shaped on its own (joining forms at the cut can differ).
+    while (cut > 0 and measure.width(text[0..cut]) + ellipsis_width > max_width) {
+        var prev: usize = 0;
+        while (true) {
+            const next = unicode.nextGraphemeBoundary(text, prev);
+            if (next >= cut) break;
+            prev = next;
+        }
+        cut = prev;
+    }
+    return cut;
+}
+
+/// How a placed line is selected: a logical byte range, or the graphemes
+/// whose centre lies strictly between two x.
+pub const Selection = union(enum) {
+    bytes: [2]usize,
+    x: [2]f32,
+};
+
+/// One line of styled text pieces, appended in logical order and placed
+/// once the line is complete: reshaped across piece boundaries, split and
+/// reordered into visual order (UAX #9 L2), and aligned. Answers caret, hit
+/// and selection queries against where the pieces landed.
+///
+/// Every function taking `shaping` calls back into the caller's shaper:
+/// - `caretOffset(*const Piece, off) f32`: caret x after `off` logical bytes,
+///   from the piece's left edge (an RTL piece starts at its right edge).
+/// - `byteAtOffset(*const Piece, x) usize`: inverse of `caretOffset`.
+/// - `sameRun(*const Piece, *const Piece) bool`: the two can shape as one
+///   run (same font), so one is shaping context for the other.
+/// - `reshape(*Piece, context, item_start, ReshapeOptions) bool`: shape
+///   `piece.text`, found at `context[item_start..]`, with the rest of
+///   `context` around it; sets `w` (and `h` for a split). False on failure,
+///   where a split must still leave a usable width.
+pub fn Line(comptime Payload: type) type {
+    return struct {
+        const Self = @This();
+
+        pub const Piece = struct {
+            text: []const u8,
+            /// Offset of `text` within the caller's whole text.
+            byte: usize,
+            x: f32,
+            y: f32,
+            w: f32,
+            h: f32,
+            /// Odd bidi level: the logical prefix occupies the right of `[x, x + w)`.
+            rtl: bool = false,
+            /// `text` ends in the hard break that closes the line.
+            newline: bool,
+            data: Payload,
+
+            /// Caret x after `off` logical bytes, from the pen positions of
+            /// the shape (ink widths are not additive).
+            pub fn caretX(piece: *const Piece, shaping: anytype, off: usize) f32 {
+                return piece.x + shaping.caretOffset(piece, off);
+            }
+
+            /// The caret for a point at `x` inside the piece. Landing on the
+            /// logical end is the far side of a level-run boundary, and
+            /// `.before` keeps the caret there instead of letting the next
+            /// run claim the byte and draw it elsewhere.
+            pub fn hit(piece: *const Piece, shaping: anytype, x: f32) Caret {
+                const off = @min(shaping.byteAtOffset(piece, x - piece.x), piece.text.len);
+                return .{ .byte = piece.byte + off, .affinity = if (off == piece.text.len) .before else .after };
+            }
+        };
+
+        pub const ReshapeOptions = struct {
+            base_direction: Bidi.ParagraphDirection,
+            /// Where on its line the piece starts, for tab stops.
+            tab_origin: f32 = 0,
+            /// The piece was cut from a longer one by bidi reordering, so any
+            /// shape it carries covers bytes it no longer owns.
+            split: bool = false,
+        };
+
+        pieces: std.ArrayList(Piece) = .empty,
+        /// Some piece may hold RTL text or a bidi control; false skips the
+        /// bidi pass on an LTR paragraph.
+        maybe_rtl: bool = false,
+
+        pub fn append(self: *Self, arena: std.mem.Allocator, piece: Piece) std.mem.Allocator.Error!void {
+            try self.pieces.append(arena, piece);
+            self.maybe_rtl = self.maybe_rtl or Bidi.mayNeedReorder(piece.text);
+        }
+
+        pub fn clear(self: *Self) void {
+            self.pieces.clearRetainingCapacity();
+            self.maybe_rtl = false;
+        }
+
+        /// An RTL base direction reorders lines holding no RTL character at
+        /// all: digits take an even level above it and the neutrals between
+        /// them the odd base level.
+        pub fn needsReorder(self: *const Self, base_direction: Bidi.ParagraphDirection) bool {
+            return self.maybe_rtl or base_direction == .rtl;
+        }
+
+        /// Places the complete line and returns how far alignment moved it.
+        /// `direction` is the paragraph's base direction, `.auto` until its
+        /// first strong character, which pins it.
+        pub fn place(self: *Self, arena: std.mem.Allocator, shaping: anytype, direction: *Bidi.ParagraphDirection, text_align: Align, width: f32) f32 {
+            self.reshapeAcrossPieces(arena, shaping, direction.*);
+            if (self.needsReorder(direction.*)) self.reorder(arena, shaping, direction);
+            return self.alignTo(text_align.factor(direction.* == .rtl), width);
+        }
+
+        /// Reshape pieces at non-whitespace boundaries with their neighbours'
+        /// bytes as context (Arabic joining, kerning), then re-place the line
+        /// since joined forms are narrower.
+        fn reshapeAcrossPieces(self: *Self, arena: std.mem.Allocator, shaping: anytype, base_direction: Bidi.ParagraphDirection) void {
+            const items = self.pieces.items;
+            if (items.len < 2) return;
+            var any = false;
+            for (items, 0..) |*piece, i| {
+                // A different font is a different shaping run: its glyphs would
+                // be context in the wrong typeface, and nothing joins across it.
+                const before = if (i > 0 and shaping.sameRun(&items[i - 1], piece)) contextTail(items[i - 1].text) else "";
+                const after = if (i + 1 < items.len and shaping.sameRun(&items[i + 1], piece)) contextHead(items[i + 1].text) else "";
+                const lead = if (stickyBoundary(before, piece.text)) before else "";
+                const trail = if (stickyBoundary(piece.text, after)) after else "";
+                if (lead.len == 0 and trail.len == 0) continue;
+                const context = std.mem.concat(arena, u8, &.{ lead, piece.text, trail }) catch continue;
+                if (shaping.reshape(piece, context, lead.len, ReshapeOptions{ .base_direction = base_direction, .tab_origin = piece.x })) any = true;
+            }
+            if (!any) return;
+            var x = items[0].x;
+            for (items) |*piece| {
+                piece.x = x;
+                x += piece.w;
+            }
+        }
+
+        /// Splits the line into level-run pieces, kept in logical order, and
+        /// lays them out left to right in visual order (rule L2).
+        fn reorder(self: *Self, arena: std.mem.Allocator, shaping: anytype, direction: *Bidi.ParagraphDirection) void {
+            const items = self.pieces.items;
+            const texts = arena.alloc([]const u8, items.len) catch return;
+            for (items, texts) |piece, *t| t.* = piece.text;
+            const runs = (Bidi.lineRuns(arena, texts, direction) catch return) orelse return;
+
+            var out: std.ArrayList(Piece) = .empty;
+            out.ensureTotalCapacityPrecise(arena, runs.len) catch return;
+            for (runs) |run| {
+                const src = items[run.slice];
+                var piece = src;
+                piece.text = src.text[run.start..run.end];
+                piece.byte = src.byte + run.start;
+                piece.rtl = run.level % 2 == 1;
+                if (run.start != 0 or run.end != src.text.len) {
+                    // Only the piece holding the source's tail closes the line.
+                    piece.newline = src.newline and run.end == src.text.len;
+                    _ = shaping.reshape(&piece, src.text, run.start, ReshapeOptions{ .base_direction = direction.*, .split = true });
+                }
+                out.appendAssumeCapacity(piece);
+            }
+
+            const levels = arena.alloc(u8, runs.len) catch return;
+            for (runs, levels) |run, *l| l.* = run.level;
+            const order = Bidi.reorderVisual(arena, levels) catch return;
+            var x = items[0].x;
+            for (order) |i| {
+                out.items[i].x = x;
+                x += out.items[i].w;
+            }
+            self.pieces = out;
+        }
+
+        fn alignTo(self: *Self, align_factor: f32, width: f32) f32 {
+            const items = self.pieces.items;
+            if (align_factor == 0 or items.len == 0) return 0;
+            var right = items[0].x;
+            for (items) |piece| right = @max(right, piece.x + piece.w);
+            // A caller that has no width yet leaves the line where it is.
+            const shift = (width - right) * align_factor;
+            if (width == 0 or shift <= 0) return 0;
+            for (items) |*piece| piece.x += shift;
+            return shift;
+        }
+
+        /// First and last caret byte; a trailing hard break is not a caret
+        /// position of its own.
+        pub fn bytes(self: *const Self) [2]usize {
+            var range: [2]usize = .{ std.math.maxInt(usize), 0 };
+            for (self.pieces.items) |piece| {
+                range[0] = @min(range[0], piece.byte);
+                range[1] = @max(range[1], piece.byte + piece.text.len - root.trailingHardBreakLen(piece.text));
+            }
+            return range;
+        }
+
+        /// Far-right byte: the logical end of a line read left to right, the
+        /// logical start of one read right to left.
+        pub fn endByte(self: *const Self) usize {
+            const items = self.pieces.items;
+            var last = items[0];
+            for (items) |piece| {
+                if (piece.x + piece.w > last.x + last.w) last = piece;
+            }
+            if (last.rtl) return last.byte;
+            return last.byte + last.text.len - root.trailingHardBreakLen(last.text);
+        }
+
+        pub fn leftX(self: *const Self) f32 {
+            var left = self.pieces.items[0].x;
+            for (self.pieces.items) |piece| left = @min(left, piece.x);
+            return left;
+        }
+
+        pub fn mixedDirection(self: *const Self) bool {
+            const items = self.pieces.items;
+            for (items) |piece| if (piece.rtl != items[0].rtl) return true;
+            return false;
+        }
+
+        /// Every caret position on the line, left to right. Quadratic in the
+        /// line length; one line per query is cheap enough.
+        pub fn stops(self: *const Self, arena: std.mem.Allocator, shaping: anytype) []const CaretStop {
+            var list: std.ArrayList(CaretStop) = .empty;
+            for (self.pieces.items, 0..) |*piece, index| {
+                // A trailing hard break is not a caret position of its own: the
+                // caret past it belongs to the next line.
+                const text = piece.text[0 .. piece.text.len - root.trailingHardBreakLen(piece.text)];
+                var off: usize = 0;
+                while (true) {
+                    list.append(arena, .{
+                        .x = piece.caretX(shaping, off),
+                        .byte = piece.byte + off,
+                        // A lone hard break closes no text, so it is not the far side of any.
+                        .affinity = if (off == text.len and off > 0) .before else .after,
+                        .rtl = piece.rtl,
+                        .frag = index,
+                    }) catch break;
+                    if (off >= text.len) break;
+                    off = unicode.nextGraphemeBoundary(text, off);
+                }
+            }
+            return sortStops(list.items);
+        }
+
+        /// Where the caret for `caret` is drawn, or null when another line
+        /// owns it. A wrap point belongs to the line its affinity points
+        /// into; `text_done` says no line follows to claim the end.
+        pub fn caret(self: *const Self, arena: std.mem.Allocator, shaping: anytype, at: Caret, text_done: bool, paragraph_rtl: bool) ?CaretStop {
+            const range = self.textBytes();
+            if (at.byte < range[0] or at.byte > range[1]) return null;
+            if (at.byte == range[0] and at.affinity == .before and range[0] != 0) return null;
+            if (at.byte == range[1] and at.affinity == .after and !text_done) return null;
+            return drawnStop(self.stops(arena, shaping), at.byte, self.bytes(), paragraph_rtl);
+        }
+
+        fn textBytes(self: *const Self) [2]usize {
+            var range: [2]usize = .{ std.math.maxInt(usize), 0 };
+            for (self.pieces.items) |piece| {
+                range[0] = @min(range[0], piece.byte);
+                range[1] = @max(range[1], piece.byte + piece.text.len);
+            }
+            return range;
+        }
+
+        pub const Hit = struct { index: usize, caret: Caret };
+
+        /// Which piece a point hits, scanned by visual x. `line_end` answers
+        /// a point past the far edge of a hard-broken line; a wrapped line's
+        /// far edge is left to the caller, which knows where the next starts.
+        pub fn hit(self: *const Self, shaping: anytype, x: f32, y: f32, line_end: usize) ?Hit {
+            const items = self.pieces.items;
+            if (items.len == 0) return null;
+            // Above the line there is no x to read, so the answer is where the
+            // line starts in the text.
+            if (y < items[0].y) return .{ .index = 0, .caret = .{ .byte = items[0].byte, .affinity = .after } };
+
+            var before: ?usize = null;
+            var past_end = false;
+            for (items, 0..) |*piece, i| {
+                if (y >= piece.y + piece.h) continue;
+                if (x < piece.x) {
+                    if (before == null or piece.x < items[before.?].x) before = i;
+                } else if (x < piece.x + piece.w) {
+                    return .{ .index = i, .caret = piece.hit(shaping, x) };
+                } else if (piece.newline) {
+                    past_end = true;
+                }
+            }
+            if (before) |i| {
+                const piece = items[i];
+                return .{ .index = i, .caret = .{ .byte = if (piece.rtl) piece.byte + piece.text.len else piece.byte, .affinity = .after } };
+            }
+            if (!past_end) return null;
+            // The far-right byte can sit in any piece of a reordered line.
+            for (items, 0..) |piece, i| {
+                if (line_end >= piece.byte and line_end < piece.byte + piece.text.len) return .{ .index = i, .caret = .{ .byte = line_end, .affinity = .after } };
+            }
+            return .{ .index = items.len - 1, .caret = .{ .byte = line_end, .affinity = .after } };
+        }
+
+        /// Offsets of piece `index`'s text that `selection` covers. A piece is
+        /// one level run, so what lies between two x on screen is one range.
+        pub fn selected(self: *const Self, shaping: anytype, index: usize, selection: Selection) [2]usize {
+            const piece = &self.pieces.items[index];
+            switch (selection) {
+                .bytes => |b| {
+                    const start = std.math.clamp(b[0], piece.byte, piece.byte + piece.text.len) - piece.byte;
+                    const end = std.math.clamp(b[1], piece.byte, piece.byte + piece.text.len) - piece.byte;
+                    return .{ start, @max(start, end) };
+                },
+                .x => |span| {
+                    var first: ?usize = null;
+                    var last: usize = 0;
+                    var off: usize = 0;
+                    var x0 = piece.caretX(shaping, 0);
+                    while (off < piece.text.len) {
+                        const next = unicode.nextGraphemeBoundary(piece.text, off);
+                        const x1 = piece.caretX(shaping, next);
+                        const center = (x0 + x1) / 2;
+                        if (center > span[0] and center < span[1]) {
+                            if (first == null) first = off;
+                            last = next;
+                        }
+                        off = next;
+                        x0 = x1;
+                    }
+                    return .{ first orelse 0, if (first != null) last else 0 };
+                },
+            }
+        }
+
+        pub const Step = struct {
+            /// Where the caret landed, null if it did not move on this line.
+            to: ?Caret,
+            /// Logical steps left over that leave the line (positive forward).
+            logical: i8,
+        };
+
+        /// Steps the caret `count` graphemes across the line in visual order
+        /// (positive right). A step past the paragraph's end edge from the
+        /// line's last byte, or past its start edge from the first, is handed
+        /// back as a logical count that leaves the line (TextKit).
+        pub fn stepVisual(self: *const Self, arena: std.mem.Allocator, shaping: anytype, from: Caret, count: i8, paragraph_rtl: bool) Step {
+            if (count == 0) return .{ .to = null, .logical = 0 };
+            if (self.pieces.items.len == 0) return .{ .to = null, .logical = if (paragraph_rtl) -count else count };
+            const range = self.bytes();
+            const moves = movementStops(arena, self.stops(arena, shaping), range, paragraph_rtl);
+            var idx = stopIndex(moves, from.byte, from.affinity) orelse return .{ .to = null, .logical = count };
+
+            var left = count;
+            var to: ?Caret = null;
+            while (left != 0) {
+                const right = left > 0;
+                idx = nextVisualStop(moves, idx, right, paragraph_rtl) orelse break;
+                to = .{ .byte = moves[idx].byte, .affinity = if (moves[idx].byte == range[1]) .before else .after };
+                left -= if (right) 1 else -1;
+            }
+            // A count that outruns the line after a step landed is dropped;
+            // key repeat brings the rest.
+            if (to != null) return .{ .to = to, .logical = 0 };
+            const toward_end = (left > 0) != paragraph_rtl;
+            const at = moves[idx].byte;
+            if (toward_end and at == range[1] or !toward_end and at == range[0]) {
+                return .{ .to = null, .logical = if (paragraph_rtl) -left else left };
+            }
+            return .{ .to = null, .logical = 0 };
+        }
+    };
 }
