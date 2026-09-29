@@ -381,6 +381,7 @@ pub fn Cache(comptime FontKey: type) type {
             cluster_starts: []u32,
             cluster_ends: []u32,
             segments: []Segment,
+            first_run_rtl: bool,
 
             pub const Segment = struct { font_key: FontKey, glyph_start: u32, glyph_end: u32 };
 
@@ -444,6 +445,7 @@ pub fn Cache(comptime FontKey: type) type {
                     .cluster_starts = cluster_starts,
                     .cluster_ends = cluster_ends,
                     .segments = owned_segments,
+                    .first_run_rtl = line.buffer.first_run_rtl,
                 } };
             }
 
@@ -608,6 +610,7 @@ pub fn Cache(comptime FontKey: type) type {
                 pos.* = .{ .x_advance = glyph.x_advance, .x_offset = glyph.x_offset, .y_offset = glyph.y_offset };
             }
             buffer.have_positions = true;
+            buffer.first_run_rtl = cached.first_run_rtl;
 
             const codepoints = try output.dupe(u21, cached.codepoints);
             errdefer output.free(codepoints);

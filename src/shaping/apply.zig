@@ -2021,6 +2021,14 @@ fn applyLookup(
         return;
     }
 
+    const stats = if (common.instrument_lookups) common.statsFor(table_index, entry.index) else {};
+    if (common.instrument_lookups) {
+        stats.passes += 1;
+        stats.sub_count = sub_count;
+        stats.mask = entry.mask;
+        stats.tag = entry.feature_tag;
+    }
+
     if (table_index == 0) buffer.clearOutput();
     while (buffer.idx < buffer.len()) {
         // hb's `apply_forward`: find the next applicable glyph in a tight
@@ -2028,6 +2036,17 @@ fn applyLookup(
         const infos = buffer.info.items;
         var next = buffer.idx;
         while (next < infos.len) : (next += 1) {
+            if (common.instrument_lookups) {
+                stats.visits += 1;
+                const gi = &infos[next];
+                if (gi.mask & entry.mask != 0) {
+                    stats.mask_pass += 1;
+                    if (entry.digest.mayHave(gi.codepoint)) {
+                        stats.digest_pass += 1;
+                        if (matchesLookupProps(gi, gdef, lookup_flags)) stats.props_pass += 1;
+                    }
+                }
+            }
             if (infos[next].mask & entry.mask != 0 and
                 entry.digest.mayHave(infos[next].codepoint) and
                 matchesLookupProps(&infos[next], gdef, lookup_flags)) break;
@@ -2039,6 +2058,7 @@ fn applyLookup(
             var si: u16 = 0;
             while (si < sub_count) : (si += 1) {
                 if (filter) |f| si = @intCast(f.next(buffer.info.items[buffer.idx].codepoint, si) orelse break);
+                if (common.instrument_lookups) stats.sub_probe += 1;
                 var sub_type = lookup_type;
                 var sub_cov: ?*const parsing.Table.Layout.Coverage.Resolved = null;
                 var sub_cache: ?*common.SubtableCache = null;
@@ -2049,11 +2069,23 @@ fn applyLookup(
                     if (subtables[si].cache != common.SubtableInfo.no_cache) sub_cache = &caches[subtables[si].cache];
                     break :blk @as(usize, subtables[si].offset);
                 } else try lk.subtableOffset(si);
+                if (common.instrument_lookups) {
+                    stats.sub_digest_pass += 1;
+                    if (sub_cov) |c| {
+                        const g = buffer.info.items[buffer.idx].codepoint;
+                        if (g <= std.math.maxInt(u16)) {
+                            if ((c.get(@intCast(g)) catch null) != null) stats.cov_hit += 1;
+                        }
+                    }
+                }
                 applied = if (table_index == 0)
                     try applyGsubSubtable(layout, sub_type, sub_off, sub_cov, sub_cache, entry.mask, entry.random, joiners, buffer, gdef, lookup_flags, max_nesting_level)
                 else
                     try applyGposSubtable(layout, sub_type, sub_off, sub_cov, sub_cache, joiners, gdef, lookup_flags, buffer, direction, max_nesting_level);
-                if (applied) break;
+                if (applied) {
+                    if (common.instrument_lookups) stats.applied += 1;
+                    break;
+                }
             }
         }
         if (!applied) try buffer.nextGlyph();

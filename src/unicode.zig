@@ -925,6 +925,47 @@ pub fn nextGraphemeBoundary(utf8: []const u8, start: usize) usize {
     return utf8.len;
 }
 
+const word_break_bytes = " \n!\"#$%&()*+,-./:;<=>?@[\\]^_`{|}~";
+
+/// Whether `txt[i]` is part of a word for word moves: UAX #29 (as ICU tailors
+/// it) keeps `_` in words, `.` and `'` between letters, and `.`, `'`, `,` and
+/// `;` between digits. Any non-ASCII byte counts as a letter.
+// ponytail: byte-level UAX #29 subset, context stops at the chunk edge; port a
+// full word segmenter if non-Latin punctuation needs it.
+pub fn isWordByte(txt: []const u8, i: usize) bool {
+    const c = txt[i];
+    if (c == '_' or std.mem.findScalar(u8, word_break_bytes, c) == null) return true;
+    if (i == 0 or i + 1 >= txt.len) return false;
+    const prev = txt[i - 1];
+    const next = txt[i + 1];
+    const letters = (std.ascii.isAlphabetic(prev) or prev >= 0x80) and (std.ascii.isAlphabetic(next) or next >= 0x80);
+    const digits = std.ascii.isDigit(prev) and std.ascii.isDigit(next);
+    return switch (c) {
+        '.', '\'' => letters or digits,
+        ',', ';' => digits,
+        else => false,
+    };
+}
+
+pub const WordByteDirection = enum { forward, backward };
+
+/// First (`.forward`) or last (`.backward`) index in `txt[from..to]` whose
+/// byte is (`want`) or is not part of a word.
+pub fn findWordByte(txt: []const u8, from: usize, to: usize, direction: WordByteDirection, want: bool) ?usize {
+    if (from >= to) return null;
+    switch (direction) {
+        .forward => for (from..to) |i| if (isWordByte(txt, i) == want) return i,
+        .backward => {
+            var i = to;
+            while (i > from) {
+                i -= 1;
+                if (isWordByte(txt, i) == want) return i;
+            }
+        },
+    }
+    return null;
+}
+
 /// hb's `is_variation_selector`: VS1-256, not the Mongolian FVSes.
 pub fn isVariationSelector(cp: u21) bool {
     return (cp >= 0xFE00 and cp <= 0xFE0F) or (cp >= 0xE0100 and cp <= 0xE01EF);

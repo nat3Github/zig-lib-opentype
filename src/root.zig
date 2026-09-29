@@ -30,6 +30,7 @@ pub const Feature = shaping.Feature;
 pub const shapeWithContext = shaping.shapeWithContext;
 pub const shapeBidiParagraphWithFallback = shaping.shapeBidiParagraphWithFallback;
 
+pub const line = @import("line.zig");
 pub const line_cache = @import("shaping/line_cache.zig");
 pub const ShapedLine = line_cache.ShapedLine;
 pub const decodeLine = line_cache.decodeLine;
@@ -59,6 +60,7 @@ test {
     _ = rasterization;
     _ = hinting;
     _ = render;
+    _ = line;
     _ = line_cache;
 }
 

@@ -2,7 +2,7 @@
 const std = @import("std");
 const parsing = @import("parsing.zig");
 
-const common = @import("shaping/common.zig");
+pub const common = @import("shaping/common.zig");
 const metrics_mod = @import("shaping/metrics.zig");
 const map_mod = @import("shaping/map.zig");
 const apply_mod = @import("shaping/apply.zig");
@@ -137,7 +137,7 @@ pub fn shape(
     language_tags: []const Tag,
     extra_features: []const Feature,
 ) (parsing.Font.ParseError || error{OutOfMemory})!Buffer {
-    return shapeImpl(allocator, font, codepoints, direction, script_tags, language_tags, extra_features, &.{}, null, null);
+    return shapeImpl(allocator, font, codepoints, direction, script_tags, language_tags, extra_features, &.{}, null, .{}, null);
 }
 
 /// Same as `shape`, but `normalized_coords` (per-axis values in [-1, 1],
@@ -156,7 +156,7 @@ pub fn shapeVaried(
     extra_features: []const Feature,
     normalized_coords: []const f32,
 ) (parsing.Font.ParseError || error{OutOfMemory})!Buffer {
-    return shapeImpl(allocator, font, codepoints, direction, script_tags, language_tags, extra_features, normalized_coords, null, null);
+    return shapeImpl(allocator, font, codepoints, direction, script_tags, language_tags, extra_features, normalized_coords, null, .{}, null);
 }
 
 /// Sub-range of a `shape*` call's `codepoints` to actually emit glyphs for.
@@ -186,7 +186,7 @@ pub fn shapeWithContext(
     language_tags: []const Tag,
     extra_features: []const Feature,
 ) (parsing.Font.ParseError || error{OutOfMemory})!Buffer {
-    return shapeImpl(allocator, font, codepoints, direction, script_tags, language_tags, extra_features, &.{}, item, null);
+    return shapeImpl(allocator, font, codepoints, direction, script_tags, language_tags, extra_features, &.{}, item, .{}, null);
 }
 
 /// Everything a `shape*` call derives from the font plus the requested
@@ -463,6 +463,7 @@ fn shapeImpl(
     extra_features: []const Feature,
     normalized_coords: []const f32,
     item: ?Item,
+    context: Buffer.Context,
     plans: ?Plans,
 ) (parsing.Font.ParseError || error{OutOfMemory})!Buffer {
     // The plan only depends on font+tags, not on buffer glyph content, so it
@@ -483,7 +484,7 @@ fn shapeImpl(
         owned_plan = try Plan.init(allocator, font, script_tags, language_tags, extra_features, direction, variations_index);
         break :blk &owned_plan.?;
     };
-    return shapeWithPlanImpl(allocator, font, plan, codepoints, direction, script_tags, normalized_coords, item);
+    return shapeWithPlanImpl(allocator, font, plan, codepoints, direction, script_tags, normalized_coords, item, context);
 }
 
 /// Shapes against a caller-built `Plan`, skipping the plan-cache lookup:
@@ -499,7 +500,7 @@ pub fn shapeWithPlan(
     script_tags: []const Tag,
     normalized_coords: []const f32,
 ) (parsing.Font.ParseError || error{OutOfMemory})!Buffer {
-    return shapeWithPlanImpl(allocator, font, plan, codepoints, direction, script_tags, normalized_coords, null);
+    return shapeWithPlanImpl(allocator, font, plan, codepoints, direction, script_tags, normalized_coords, null, .{});
 }
 
 fn shapeWithPlanImpl(
@@ -511,6 +512,7 @@ fn shapeWithPlanImpl(
     script_tags: []const Tag,
     all_normalized_coords: []const f32,
     item: ?Item,
+    context: Buffer.Context,
 ) (parsing.Font.ParseError || error{OutOfMemory})!Buffer {
     // hb's `has_nonzero_coords`: at the default instance every variation
     // delta is zero, so skip evaluating them.
@@ -520,6 +522,7 @@ fn shapeWithPlanImpl(
 
     var buffer = Buffer.init(allocator);
     errdefer buffer.deinit();
+    buffer.context = context;
 
     // Glyph count starts 1:1 with codepoints; presizing avoids the ~log2(n)
     // growth reallocations `.add()` would otherwise trigger per call.
@@ -924,7 +927,7 @@ fn shapeBidiParagraphImpl(
         const run_direction: Direction = if (run.level % 2 == 1) .right_to_left else .left_to_right;
         var ot_tags_storage: [2]Tag = undefined;
         const run_script_tags: []const Tag = if (script_tags.len != 0) script_tags else unicode.openTypeScriptTags(run.script, &ot_tags_storage);
-        run_buffers[i] = try shapeImpl(allocator, fonts[run.font_index], codepoints[run.start..run.end], run_direction, run_script_tags, language_tags, extra_features, normalized_coords, null, plans);
+        run_buffers[i] = try shapeImpl(allocator, fonts[run.font_index], codepoints[run.start..run.end], run_direction, run_script_tags, language_tags, extra_features, normalized_coords, null, Buffer.Context.around(codepoints, run.start, run.end), plans);
         run_buffers_made += 1;
         for (run_buffers[i].info.items) |*info| info.cluster += @intCast(run.start);
         run_levels[i] = run.level;
@@ -955,6 +958,7 @@ fn shapeBidiParagraphImpl(
         }
         retainItemGlyphs(&result, it);
     }
+    if (result.info.items.len > 0) result.first_run_rtl = levels[result.info.items[0].cluster] % 2 == 1;
 
     return result;
 }
@@ -1033,15 +1037,7 @@ pub fn shapeWithFallback(
     var span_index: usize = 0;
     while (span_index < spans.len) : (span_index += 1) {
         const span = spans[if (backward) spans.len - 1 - span_index else span_index];
-        var span_buffer = try shape(
-            allocator,
-            fonts[span.font_index],
-            codepoints[span.start..span.end],
-            direction,
-            script_tags,
-            language_tags,
-            extra_features,
-        );
+        var span_buffer = try shapeImpl(allocator, fonts[span.font_index], codepoints[span.start..span.end], direction, script_tags, language_tags, extra_features, &.{}, null, Buffer.Context.around(codepoints, span.start, span.end), null);
         defer span_buffer.deinit();
 
         for (span_buffer.info.items) |*info| info.cluster += @intCast(span.start);

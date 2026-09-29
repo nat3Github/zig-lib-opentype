@@ -27,11 +27,8 @@ const tag_stch = Tag{ 's', 't', 'c', 'h' };
 // - mongolian_variation_selectors (copy shaping action from base to a
 //   following Mongolian variation selector) - Mongolian dispatch isn't
 //   wired in at all this session (see dispatch note below).
-// - buffer pre/post-context handling and the unsafe_to_break/
-//   unsafe_to_concat/safe_to_insert_tatweel bookkeeping in hb's
-//   arabic_joining: those exist for hb's incremental/segmented shaping
-//   API, which this port's single-call `shape()` has no equivalent
-//   surface for.
+// - the unsafe_to_concat/safe_to_insert_tatweel bookkeeping in hb's
+//   arabic_joining: this port has no consumer for those flags.
 //
 // Dispatch: activates when `arab` or `syrc` appears in `shape()`'s
 // caller-supplied `script_tags` - same "caller supplies the tag" stand-in
@@ -79,6 +76,12 @@ const arabic_state_table = [7][6]ArabicStateEntry{
 fn arabicJoining(buffer: *Buffer) void {
     var prev: ?usize = null;
     var state: u8 = 0;
+    for (buffer.context.preSlice()) |codepoint| {
+        const jt = unicode.arabicJoiningType(codepoint);
+        if (jt == .transparent) continue;
+        state = arabic_state_table[state][@intFromEnum(jt)].next_state;
+        break;
+    }
     for (buffer.info.items, 0..) |*info, i| {
         const jt = unicode.arabicJoiningType(@intCast(info.codepoint));
         if (jt == .transparent) {
@@ -93,6 +96,15 @@ fn arabicJoining(buffer: *Buffer) void {
         info.arabic_shaping_action = @intFromEnum(entry.curr_action);
         prev = i;
         state = entry.next_state;
+    }
+    for (buffer.context.postSlice()) |codepoint| {
+        const jt = unicode.arabicJoiningType(codepoint);
+        if (jt == .transparent) continue;
+        const entry = arabic_state_table[state][@intFromEnum(jt)];
+        if (entry.prev_action != .none and prev != null) {
+            buffer.info.items[prev.?].arabic_shaping_action = @intFromEnum(entry.prev_action);
+        }
+        break;
     }
 }
 

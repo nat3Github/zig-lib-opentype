@@ -355,6 +355,45 @@ pub const Buffer = struct {
     /// Wraps within 1..7 like hb's 3-bit field; a collision only costs a
     /// mark the component disambiguation it would otherwise have got.
     lig_serial: u8 = 0,
+    context: Context = .{},
+    /// Level parity of the first visual run, from the bidi shaper: a single
+    /// cluster has no glyph order for `isRtl` to read.
+    first_run_rtl: bool = false,
+
+    /// hb's buffer `context`: raw text either side of the shaped run, so a
+    /// run cut out of a longer paragraph still joins against its neighbours.
+    /// `pre` is nearest-first like hb's `context[0]`.
+    pub const Context = struct {
+        pub const length = 5;
+        pre: [length]u21 = undefined,
+        pre_len: u8 = 0,
+        post: [length]u21 = undefined,
+        post_len: u8 = 0,
+
+        /// Ported from hb_buffer_add_utf's pre/post-context fill.
+        pub fn around(text: []const u21, start: usize, end: usize) Context {
+            var context: Context = .{};
+            var before = start;
+            while (before > 0 and context.pre_len < length) : (context.pre_len += 1) {
+                before -= 1;
+                context.pre[context.pre_len] = text[before];
+            }
+            var after = end;
+            while (after < text.len and context.post_len < length) : (context.post_len += 1) {
+                context.post[context.post_len] = text[after];
+                after += 1;
+            }
+            return context;
+        }
+
+        pub fn preSlice(self: *const Context) []const u21 {
+            return self.pre[0..self.pre_len];
+        }
+
+        pub fn postSlice(self: *const Context) []const u21 {
+            return self.post[0..self.post_len];
+        }
+    };
 
     pub fn randomNumber(self: *Buffer) u32 {
         self.random_state = @intCast(@as(u64, self.random_state) * 48271 % 2147483647);
@@ -1074,7 +1113,7 @@ pub const Buffer = struct {
             }
             prev = info.cluster;
         }
-        return false;
+        return self.first_run_rtl;
     }
 };
 
@@ -1250,4 +1289,40 @@ pub fn combiningClassOf(info: *GlyphInfo) u8 {
     }
     if (info.arabic_mcm_moved) return if (info.ccc == 220) 22 else 26;
     return info.ccc;
+}
+
+/// ponytail: temporary per-lookup instrumentation for the shaping-perf
+/// investigation. Flip to true, build the probe, run --lookup-stats. Ceiling:
+/// globals, fixed table, single-threaded. Delete once the question is settled.
+pub const instrument_lookups = false;
+
+pub const LookupStats = struct {
+    lookup_index: u16 = 0,
+    table_index: u8 = 0,
+    sub_count: u16 = 0,
+    mask: u32 = 0,
+    tag: [4]u8 = "    ".*,
+    passes: u64 = 0,
+    visits: u64 = 0,
+    mask_pass: u64 = 0,
+    digest_pass: u64 = 0,
+    props_pass: u64 = 0,
+    sub_probe: u64 = 0,
+    sub_digest_pass: u64 = 0,
+    cov_hit: u64 = 0,
+    applied: u64 = 0,
+    ns: u64 = 0,
+};
+
+pub var lookup_stats: [2][1024]LookupStats = @splat(@splat(.{}));
+
+pub fn statsFor(table_index: u1, lookup_index: u16) *LookupStats {
+    const s = &lookup_stats[table_index][lookup_index % 1024];
+    s.lookup_index = lookup_index;
+    s.table_index = table_index;
+    return s;
+}
+
+pub fn resetLookupStats() void {
+    lookup_stats = @splat(@splat(.{}));
 }
