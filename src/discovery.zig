@@ -22,6 +22,8 @@ pub const CoverageCache = stack.CoverageCache;
 /// Loading faces through whichever OS backend is compiled in.
 pub const system = @import("discovery/system.zig");
 
+pub const FontSet = @import("discovery/font_set.zig");
+
 test {
     _ = fontconfig;
     _ = android;
@@ -31,6 +33,7 @@ test {
     _ = core_text;
     _ = directwrite;
     _ = system;
+    _ = FontSet;
 }
 
 /// Index of the face in collection `file` whose `name` table PostScript
