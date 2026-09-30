@@ -267,6 +267,125 @@ pub const Selection = union(enum) {
     x: [2]f32,
 };
 
+/// A selection extended between an anchor and a focus caret, resolved line
+/// by line in visual order (TextKit): across a direction boundary it covers
+/// the graphemes on screen between the two carets, which can be several
+/// logical ranges. Feed it each placed line top to bottom through
+/// `lineSelection`, each piece's selected offsets through `record`, then
+/// read the result with `finish`.
+pub const VisualSelection = struct {
+    pub const max_ranges = 8;
+
+    anchor_seen: bool = false,
+    focus_seen: bool = false,
+    anchor_x: f32 = 0,
+    focus_x: f32 = 0,
+    anchor_y: f32 = 0,
+    focus_y: f32 = 0,
+    /// The line holding the selection's lower caret, which Left/Right
+    /// collapse onto when the selection spans lines.
+    top_line_mixed: bool = false,
+    top_line_rtl: bool = false,
+    top_line_end: usize = 0,
+    ranges: [max_ranges][2]usize = undefined,
+    len: usize = 0,
+    overflow: bool = false,
+
+    pub const Result = struct {
+        /// Logical ranges in text order.
+        ranges: []const [2]usize,
+        /// Where Left/Right collapse the selection.
+        left: Caret,
+        right: Caret,
+    };
+
+    /// How the placed `line` (a `*const Line(_)`) is selected: between the
+    /// two carets on one line; on the first line from the caret to the
+    /// line's visual end, on the last from the line's visual start to the
+    /// caret. A line without direction changes selects logically.
+    pub fn lineSelection(self: *VisualSelection, arena: std.mem.Allocator, line: anytype, shaping: anytype, anchor: Caret, focus: Caret, text_done: bool, paragraph_rtl: bool) Selection {
+        const line_first, const line_last = line.bytes();
+        const line_y = line.pieces.items[0].y;
+        const anchor_x = if (line.caret(arena, shaping, anchor, text_done, paragraph_rtl)) |st| st.x else null;
+        // A caret at the line's logical start or end selects out to the line's
+        // edge on the paragraph's side, wherever it is drawn (TextKit: Shift+Cmd+
+        // Right in "abc שלום" selects all of it).
+        const inf = std.math.inf(f32);
+        const edge_sign: f32 = if (paragraph_rtl) -1 else 1;
+        var focus_x = if (line.caret(arena, shaping, focus, text_done, paragraph_rtl)) |st| st.x else null;
+        if (focus_x != null and line_first != line_last) {
+            if (focus.byte == line_first) focus_x = -edge_sign * inf;
+            if (focus.byte == line_last) focus_x = edge_sign * inf;
+        }
+        if (anchor_x) |x| {
+            self.anchor_seen = true;
+            self.anchor_x = x;
+            self.anchor_y = line_y;
+        }
+        if (focus_x) |x| {
+            self.focus_seen = true;
+            self.focus_x = x;
+            self.focus_y = line_y;
+        }
+
+        const lo = @min(anchor.byte, focus.byte);
+        const hi = @max(anchor.byte, focus.byte);
+        const mixed = line.mixedDirection();
+        if ((anchor_x != null and anchor.byte == lo) or (focus_x != null and focus.byte == lo)) {
+            self.top_line_mixed = mixed;
+            self.top_line_rtl = paragraph_rtl;
+            self.top_line_end = line_last;
+        }
+        // A focus on the line's first or last byte selects logically (TextKit:
+        // Shift+Cmd+Left from "abc שלום"'s end selects all of it).
+        const focus_at_line_edge = focus_x != null and (focus.byte == line_first or focus.byte == line_last);
+        if (!mixed or focus_at_line_edge or (anchor_x == null and focus_x == null)) return .{ .bytes = .{ lo, hi } };
+        if (anchor_x) |ax| if (focus_x) |fx| return .{ .x = .{ @min(ax, fx), @max(ax, fx) } };
+
+        const x = anchor_x orelse focus_x.?;
+        const first_line = (if (anchor_x != null) anchor.byte else focus.byte) == lo;
+        return .{ .x = if (first_line != paragraph_rtl) .{ x, inf } else .{ -inf, x } };
+    }
+
+    /// Adds the offsets `piece` of a piece starting at `piece_byte` that
+    /// `Line.selected` reported, in emit (logical) order.
+    pub fn record(self: *VisualSelection, piece_byte: usize, piece: [2]usize) void {
+        if (piece[0] == piece[1]) return;
+        const range = [2]usize{ piece_byte + piece[0], piece_byte + piece[1] };
+        if (self.len > 0 and self.ranges[self.len - 1][1] == range[0]) {
+            self.ranges[self.len - 1][1] = range[1];
+        } else if (self.len < max_ranges) {
+            self.ranges[self.len] = range;
+            self.len += 1;
+        } else {
+            self.overflow = true;
+        }
+    }
+
+    /// Null when a caret was never laid out or the ranges overflowed.
+    pub fn finish(self: *const VisualSelection, anchor: Caret, focus: Caret) ?Result {
+        if (!self.anchor_seen or !self.focus_seen or self.overflow or self.len == 0) return null;
+        const ranges = self.ranges[0..self.len];
+        // Left/Right collapse onto whichever of the anchor and focus is further
+        // that way on screen (TextKit). Across lines they collapse onto the top
+        // line: toward its paragraph start the lower caret, toward its end the
+        // higher one, or the line's own end when the line mixes directions.
+        if (self.anchor_y == self.focus_y) {
+            const anchor_left = self.anchor_x <= self.focus_x;
+            return .{ .ranges = ranges, .left = if (anchor_left) anchor else focus, .right = if (anchor_left) focus else anchor };
+        }
+        const anchor_lower = anchor.byte <= focus.byte;
+        const lower = if (anchor_lower) anchor else focus;
+        const higher = if (anchor_lower) focus else anchor;
+        const toward_end: Caret = if (self.top_line_mixed) .{ .byte = self.top_line_end, .affinity = .before } else higher;
+        return .{
+            .ranges = ranges,
+            .left = if (self.top_line_rtl) toward_end else lower,
+            .right = if (self.top_line_rtl) lower else toward_end,
+        };
+    }
+};
+
 /// One line of styled text pieces, appended in logical order and placed
 /// once the line is complete: reshaped across piece boundaries, split and
 /// reordered into visual order (UAX #9 L2), and aligned. Answers caret, hit
