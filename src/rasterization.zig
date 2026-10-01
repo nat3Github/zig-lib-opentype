@@ -672,26 +672,58 @@ pub fn rasterizeSbix(
     var decoded = try parsing.Table.sbix.decodeGlyph(scratch_alloc, alloc, sbix_data, strike, glyph_id) orelse return null;
     errdefer decoded.image.deinit(alloc);
 
-    // sbix only embeds a handful of fixed-size strikes; scale the nearest
-    // one (picked by findStrike) to the requested ppem.
-    if (strike.ppem != ppem) {
-        const scale: f32 = @as(f32, @floatFromInt(ppem)) / @as(f32, @floatFromInt(strike.ppem));
-        const new_width: u32 = @intFromFloat(@round(@as(f32, @floatFromInt(decoded.image.width)) * scale));
-        const new_height: u32 = @intFromFloat(@round(@as(f32, @floatFromInt(decoded.image.height)) * scale));
-        // A tiny strike ppem makes the upscale font-controlled and unbounded.
-        if (new_width > parsing.png.max_dimension or new_height > parsing.png.max_dimension) {
-            decoded.image.deinit(alloc);
-            return null;
-        }
-        const resized = try resizeImageBilinear(alloc, decoded.image, new_width, new_height);
+    const box = try sbixBox(strike.ppem, ppem, .{
+        .width = decoded.image.width,
+        .height = decoded.image.height,
+        .origin_offset_x = decoded.origin_offset_x,
+        .origin_offset_y = decoded.origin_offset_y,
+    }, glyph_id, fallback_outline) orelse {
+        decoded.image.deinit(alloc);
+        return null;
+    };
+
+    if (box.width != decoded.image.width or box.rows != decoded.image.height) {
+        const resized = try resizeImageBilinear(alloc, decoded.image, box.width, box.rows);
         decoded.image.deinit(alloc);
         decoded.image = resized;
-        decoded.origin_offset_x = @intFromFloat(std.math.clamp(@round(@as(f32, @floatFromInt(decoded.origin_offset_x)) * scale), std.math.minInt(i16), std.math.maxInt(i16)));
-        decoded.origin_offset_y = @intFromFloat(std.math.clamp(@round(@as(f32, @floatFromInt(decoded.origin_offset_y)) * scale), std.math.minInt(i16), std.math.maxInt(i16)));
+    }
+    return .{ .width = box.width, .rows = box.rows, .left = box.left, .top = box.top, .pixels_row_major = decoded.image.pixels };
+}
+
+/// `rasterizeSbix`'s box without decoding the PNG; `pixels_row_major` is empty.
+pub fn sbixBounds(sbix_data: []const u8, ppem: u16, glyph_id: u16, fallback_outline: ?SbixFallbackOutline) RasterizeSbixError!?BitmapRgba8bit {
+    const strike = try parsing.Table.sbix.findStrike(sbix_data, ppem) orelse return null;
+    const dimensions = try parsing.Table.sbix.glyphDimensions(sbix_data, strike, glyph_id) orelse return null;
+    const box = try sbixBox(strike.ppem, ppem, dimensions, glyph_id, fallback_outline) orelse return null;
+    return .{ .width = box.width, .rows = box.rows, .left = box.left, .top = box.top, .pixels_row_major = Bitmap8bit.empty.pixels_row_major };
+}
+
+fn sbixBox(
+    strike_ppem: u16,
+    ppem: u16,
+    dimensions: parsing.Table.sbix.Dimensions,
+    glyph_id: u16,
+    fallback_outline: ?SbixFallbackOutline,
+) parsing.Font.ParseError!?struct { width: u32, rows: u32, left: i32, top: i32 } {
+    var width = dimensions.width;
+    var rows = dimensions.height;
+    var origin_offset_x = dimensions.origin_offset_x;
+    var origin_offset_y = dimensions.origin_offset_y;
+
+    // sbix only embeds a handful of fixed-size strikes; scale the nearest
+    // one (picked by findStrike) to the requested ppem.
+    if (strike_ppem != ppem) {
+        const scale: f32 = @as(f32, @floatFromInt(ppem)) / @as(f32, @floatFromInt(strike_ppem));
+        width = @intFromFloat(@round(@as(f32, @floatFromInt(width)) * scale));
+        rows = @intFromFloat(@round(@as(f32, @floatFromInt(rows)) * scale));
+        // A tiny strike ppem makes the upscale font-controlled and unbounded.
+        if (width > parsing.png.max_dimension or rows > parsing.png.max_dimension) return null;
+        origin_offset_x = @intFromFloat(std.math.clamp(@round(@as(f32, @floatFromInt(origin_offset_x)) * scale), std.math.minInt(i16), std.math.maxInt(i16)));
+        origin_offset_y = @intFromFloat(std.math.clamp(@round(@as(f32, @floatFromInt(origin_offset_y)) * scale), std.math.minInt(i16), std.math.maxInt(i16)));
     }
 
-    var left: i32 = decoded.origin_offset_x;
-    var top: i32 = @as(i32, decoded.origin_offset_y) + @as(i32, @intCast(decoded.image.height));
+    var left: i32 = origin_offset_x;
+    var top: i32 = @as(i32, origin_offset_y) + @as(i32, @intCast(rows));
 
     if (fallback_outline) |fo| {
         const header = try parsing.Table.glyf.headerBounds(fo.glyf_data, fo.loca_data, fo.index_to_loc_format, glyph_id);
@@ -704,14 +736,7 @@ pub fn rasterizeSbix(
             }
         }
     }
-
-    return .{
-        .width = decoded.image.width,
-        .rows = decoded.image.height,
-        .left = left,
-        .top = top,
-        .pixels_row_major = decoded.image.pixels,
-    };
+    return .{ .width = width, .rows = rows, .left = left, .top = top };
 }
 
 pub const RasterizeCbdtError = parsing.Font.ParseError || parsing.Table.CBLC.GraphicError || parsing.PngDecodeError || Allocator.Error;
@@ -737,6 +762,13 @@ pub fn rasterizeCbdt(
         .top = decoded.hori_bearing_y,
         .pixels_row_major = decoded.image.pixels,
     };
+}
+
+/// `rasterizeCbdt`'s box without decoding the PNG; `pixels_row_major` is empty.
+pub fn cbdtBounds(cblc_data: []const u8, cbdt_data: []const u8, ppem: u16, glyph_id: u16) RasterizeCbdtError!?BitmapRgba8bit {
+    const strike = try parsing.Table.CBLC.findStrike(cblc_data, ppem) orelse return null;
+    const dimensions = try parsing.Table.CBLC.glyphDimensions(cblc_data, cbdt_data, strike, glyph_id) orelse return null;
+    return .{ .width = dimensions.width, .rows = dimensions.height, .left = dimensions.hori_bearing_x, .top = dimensions.hori_bearing_y, .pixels_row_major = Bitmap8bit.empty.pixels_row_major };
 }
 
 pub const OutlineSource = union(enum) {
@@ -815,7 +847,7 @@ pub fn recolorCoverageMask(
     paint: CoverageMaskFillSource,
     coverage_contrast: CoverageContrast,
 ) RasterizeColrError!BitmapRgba8bit {
-    return common.compositeOpsToCanvas(alloc, &.{.{ .bitmap = mask, .paint = paint }}, coverage_contrast);
+    return common.compositeOpsToCanvas(alloc, &.{.{ .bitmap = mask, .paint = paint }}, coverage_contrast, null);
 }
 
 pub fn freeOps(alloc: Allocator, ops: []const DrawOp) void {
@@ -860,16 +892,18 @@ pub fn rasterizeColr(
         .source = source,
         .normalized_coords = options.normalized_coords,
         .coverage_contrast = coverage_contrast,
-        // Generous for real layers (background rects, ClipList is not
-        // applied), small enough that per-layer canvases stay bounded.
-        .max_extent_px = @min(1 << 14, 8 * @as(f64, ppem) + 64),
+        // Generous for real layers (background rects, glyphs without a
+        // ClipBox), small enough that per-layer canvases stay bounded.
+        .max_extent_px = colrMaxExtentPx(ppem),
     };
     defer walker.deinit();
 
     const pixel_scale = @as(f64, ppem) / @as(f64, @floatFromInt(units_per_em));
     const root_matrix = Affine.scale(pixel_scale, pixel_scale);
 
+    var clip: ?common.PixelRect = null;
     if (try parsing.Table.COLR.baseGlyphPaintOffset(colr_data, glyph_id)) |paint_offset| {
+        clip = colrClipRect(colr_data, units_per_em, ppem, glyph_id, options.normalized_coords);
         try walker.walkPaint(try parsing.Table.COLR.paintAt(colr_data, paint_offset), root_matrix, 0);
     } else if (try parsing.Table.COLR.baseGlyphV0(colr_data, glyph_id)) |base| {
         var i: u16 = 0;
@@ -882,5 +916,33 @@ pub fn rasterizeColr(
         return null;
     }
 
-    return try common.compositeOpsToCanvas(output_allocator, walker.ops.items, walker.coverage_contrast);
+    return try common.compositeOpsToCanvas(output_allocator, walker.ops.items, walker.coverage_contrast, clip);
+}
+
+fn colrMaxExtentPx(ppem: f32) f64 {
+    return @min(1 << 14, 8 * @as(f64, ppem) + 64);
+}
+
+/// Skia's COLRv1 path: a base glyph's ClipBox, rounded out, is both its
+/// bounds and the clip its paint graph draws through.
+fn colrClipRect(colr_data: []const u8, units_per_em: u16, ppem: f32, glyph_id: u16, normalized_coords: []const f32) ?common.PixelRect {
+    const box = parsing.Table.COLR.clipBox(colr_data, glyph_id, normalized_coords) orelse return null;
+    const pixel_scale = @as(f64, ppem) / @as(f64, @floatFromInt(units_per_em));
+    // The font controls the box; clamp like the walker clamps layer geometry.
+    const extent = colrMaxExtentPx(ppem);
+    const left: i32 = @intFromFloat(std.math.clamp(@floor(box.x_min * pixel_scale), -extent, extent));
+    const right: i32 = @intFromFloat(std.math.clamp(@ceil(box.x_max * pixel_scale), -extent, extent));
+    const bottom: i32 = @intFromFloat(std.math.clamp(@floor(box.y_min * pixel_scale), -extent, extent));
+    const top: i32 = @intFromFloat(std.math.clamp(@ceil(box.y_max * pixel_scale), -extent, extent));
+    if (right <= left or top <= bottom) return .{ .left = 0, .top = 0, .right = 0, .bottom = 0 };
+    return .{ .left = left, .top = top, .right = right, .bottom = bottom };
+}
+
+/// `rasterizeColr`'s box for a COLRv1 glyph with a ClipBox, without walking
+/// its paint graph; null when `rasterizeColr` would have to render to know.
+/// `pixels_row_major` is empty.
+pub fn colrClipBounds(colr_data: []const u8, units_per_em: u16, ppem: f32, glyph_id: u16, normalized_coords: []const f32) parsing.Font.ParseError!?BitmapRgba8bit {
+    if (try parsing.Table.COLR.baseGlyphPaintOffset(colr_data, glyph_id) == null) return null;
+    const rect = colrClipRect(colr_data, units_per_em, ppem, glyph_id, normalized_coords) orelse return null;
+    return .{ .width = @intCast(rect.right - rect.left), .rows = @intCast(rect.top - rect.bottom), .left = rect.left, .top = rect.top, .pixels_row_major = Bitmap8bit.empty.pixels_row_major };
 }

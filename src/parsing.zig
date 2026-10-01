@@ -2943,34 +2943,65 @@ pub const Table = struct {
         }
 
         fn charstringAndSubrs(cff2_data: []const u8, glyph_id: u16) (Font.ParseError || error{OutOfMemory})!CharstringAndSubrs {
-            if (cff2_data.len < 5) return error.InvalidTableFormat;
-            const header_size = cff2_data[2];
-            const top_dict_length = std.mem.readInt(u16, cff2_data[3..][0..2], .big);
-            if (@as(u64, header_size) + top_dict_length > cff2_data.len) return error.InvalidTableFormat;
-            const top_dict_data = cff2_data[header_size..][0..top_dict_length];
-            const top = try parseCffDict(top_dict_data);
+            var ctx = try Context.init(cff2_data);
+            return ctx.charstringAndSubrs(glyph_id);
+        }
 
-            const gsubr_pos = @as(usize, header_size) + top_dict_length;
-            const global_subrs = (try readCffIndex(cff2_data, gsubr_pos, true)).index;
+        /// CFF2 counterpart of `cff.Context`: header, top DICT, GSubr and
+        /// CharStrings INDEXes parsed once, the last FD's subrs memoized.
+        pub const Context = struct {
+            data: []const u8,
+            global_subrs: CffIndex,
+            charstrings: CffIndex,
+            fdarray: ?CffIndex,
+            fdselect_offset: ?u32,
+            vstore_offset: ?u32,
+            cached_fd: ?u8,
+            local_subrs: CffIndex,
+            vsindex: u32,
 
-            const charstrings_offset = top.charstrings_offset orelse return error.InvalidTableFormat;
-            const charstrings = (try readCffIndex(cff2_data, charstrings_offset, true)).index;
-            const charstring = try charstrings.get(glyph_id);
+            pub fn init(cff2_data: []const u8) Font.ParseError!Context {
+                if (cff2_data.len < 5) return error.InvalidTableFormat;
+                const header_size = cff2_data[2];
+                const top_dict_length = std.mem.readInt(u16, cff2_data[3..][0..2], .big);
+                if (@as(u64, header_size) + top_dict_length > cff2_data.len) return error.InvalidTableFormat;
+                const top = try parseCffDict(cff2_data[header_size..][0..top_dict_length]);
 
-            var fd: u8 = 0;
-            if (top.fdselect_offset) |fdsel_off| fd = try fdForGlyph(cff2_data, fdsel_off, glyph_id);
-
-            var local_subrs = CffIndex.empty(cff2_data);
-            var vsindex: u32 = 0;
-            if (top.fdarray_offset) |fda_off| {
-                const fdarray = (try readCffIndex(cff2_data, fda_off, true)).index;
-                const fd_dict = try parseCffDict(try fdarray.get(fd));
-                local_subrs = try localSubrsFromPrivate(cff2_data, fd_dict, true);
-                if (fd_dict.private_size != 0) vsindex = (try parseCffDict(try sliceChecked(cff2_data, fd_dict.private_offset, fd_dict.private_size))).vsindex;
+                const gsubr_pos = @as(usize, header_size) + top_dict_length;
+                const charstrings_offset = top.charstrings_offset orelse return error.InvalidTableFormat;
+                return .{
+                    .data = cff2_data,
+                    .global_subrs = (try readCffIndex(cff2_data, gsubr_pos, true)).index,
+                    .charstrings = (try readCffIndex(cff2_data, charstrings_offset, true)).index,
+                    .fdarray = if (top.fdarray_offset) |fda_off| (try readCffIndex(cff2_data, fda_off, true)).index else null,
+                    .fdselect_offset = top.fdselect_offset,
+                    .vstore_offset = top.vstore_offset,
+                    .cached_fd = null,
+                    .local_subrs = CffIndex.empty(cff2_data),
+                    .vsindex = 0,
+                };
             }
 
-            return .{ .charstring = charstring, .global_subrs = global_subrs, .local_subrs = local_subrs, .vstore_offset = top.vstore_offset, .vsindex = vsindex };
-        }
+            fn selectFd(self: *Context, glyph_id: u16) Font.ParseError!void {
+                const fdarray = self.fdarray orelse return;
+                const fd: u8 = if (self.fdselect_offset) |fdsel_off| try fdForGlyph(self.data, fdsel_off, glyph_id) else 0;
+                if (self.cached_fd) |cached| if (cached == fd) return;
+                const fd_dict = try parseCffDict(try fdarray.get(fd));
+                self.local_subrs = try localSubrsFromPrivate(self.data, fd_dict, true);
+                self.vsindex = if (fd_dict.private_size != 0) (try parseCffDict(try sliceChecked(self.data, fd_dict.private_offset, fd_dict.private_size))).vsindex else 0;
+                self.cached_fd = fd;
+            }
+
+            pub fn charstringAndSubrs(self: *Context, glyph_id: u16) Font.ParseError!CharstringAndSubrs {
+                const charstring = try self.charstrings.get(glyph_id);
+                try self.selectFd(glyph_id);
+                return .{ .charstring = charstring, .global_subrs = self.global_subrs, .local_subrs = self.local_subrs, .vstore_offset = self.vstore_offset, .vsindex = self.vsindex };
+            }
+
+            pub fn outline(self: *Context, alloc: Allocator, glyph_id: u16, normalized_coords: []const f32) (Font.ParseError || error{OutOfMemory})!cff.Outline {
+                return outlineFromParts(alloc, self.data, try self.charstringAndSubrs(glyph_id), normalized_coords);
+            }
+        };
 
         pub fn glyphBounds(
             alloc: Allocator,
@@ -3288,6 +3319,51 @@ pub const Table = struct {
             else
                 .{ .outer = @truncate(var_index >> 16), .inner = @truncate(var_index) };
             return HVAR.itemDelta(data, store_offset, entry.outer, entry.inner, normalized_coords);
+        }
+
+        pub const ClipBox = struct { x_min: f32, y_min: f32, x_max: f32, y_max: f32 };
+
+        /// FreeType's `tt_face_get_color_glyph_clipbox`, in font units.
+        /// Malformed ClipLists read as "no clip box", as in FreeType.
+        pub fn clipBox(data: []const u8, glyph_id: u16, normalized_coords: []const f32) ?ClipBox {
+            if (version(data) == 0 or data.len < 34) return null;
+            const clip_list_offset = std.mem.readInt(u32, data[22..][0..4], .big);
+            if (clip_list_offset == 0 or @as(u64, clip_list_offset) + 5 > data.len) return null;
+            const clip_list = data[clip_list_offset..];
+            if (clip_list[0] != 1) return null;
+            const num_clips = std.mem.readInt(u32, clip_list[1..5], .big);
+            if (@as(u64, num_clips) * 7 > clip_list.len - 5) return null;
+
+            for (0..num_clips) |i| {
+                const record = clip_list[5 + i * 7 ..][0..7];
+                const start_glyph_id = std.mem.readInt(u16, record[0..2], .big);
+                const end_glyph_id = std.mem.readInt(u16, record[2..4], .big);
+                if (glyph_id < start_glyph_id or glyph_id > end_glyph_id) continue;
+
+                const box_offset = std.mem.readInt(u24, record[4..7], .big);
+                if (@as(u64, box_offset) + 9 > clip_list.len) return null;
+                const box = clip_list[box_offset..];
+                const format = box[0];
+                if (format != 1 and format != 2) return null;
+                var result: ClipBox = .{
+                    .x_min = @floatFromInt(std.mem.readInt(i16, box[1..3], .big)),
+                    .y_min = @floatFromInt(std.mem.readInt(i16, box[3..5], .big)),
+                    .x_max = @floatFromInt(std.mem.readInt(i16, box[5..7], .big)),
+                    .y_max = @floatFromInt(std.mem.readInt(i16, box[7..9], .big)),
+                };
+                if (format == 2) {
+                    if (box.len < 13) return null;
+                    const var_index_base = std.mem.readInt(u32, box[9..13], .big);
+                    if (var_index_base != no_variation) {
+                        result.x_min += variationDelta(data, var_index_base, normalized_coords);
+                        result.y_min += variationDelta(data, var_index_base +% 1, normalized_coords);
+                        result.x_max += variationDelta(data, var_index_base +% 2, normalized_coords);
+                        result.y_max += variationDelta(data, var_index_base +% 3, normalized_coords);
+                    }
+                }
+                return result;
+            }
+            return null;
         }
 
         pub fn baseGlyphs(alloc: Allocator, data: []const u8) (Font.ParseError || error{OutOfMemory})![]const BaseGlyph {
@@ -3626,17 +3702,10 @@ pub const Table = struct {
             };
         }
 
-        /// Decodes the glyph's image at `strike`, resolving `dupe`/`flip`
-        /// indirection (depth-capped, matching FreeType's cap of 4 —
-        /// `dupe` chains are attacker-controlled and can otherwise cycle).
-        /// Returns `null` if the glyph has no graphic at this strike.
-        pub fn decodeGlyph(
-            scratch_alloc: Allocator,
-            alloc: Allocator,
-            data: []const u8,
-            strike: Strike,
-            glyph_id: u16,
-        ) (Font.ParseError || GraphicError || png.DecodeError || error{OutOfMemory})!?Image {
+        /// Resolves `dupe`/`flip` indirection (depth-capped, matching
+        /// FreeType's cap of 4 — `dupe` chains are attacker-controlled and
+        /// can otherwise cycle) down to a `png ` graphic.
+        fn resolveGraphic(data: []const u8, strike: Strike, glyph_id: u16) (Font.ParseError || GraphicError)!?struct { graphic: RawGraphic, flipped: bool } {
             var current_glyph_id = glyph_id;
             var flipped = false;
             var depth: u8 = 0;
@@ -3658,15 +3727,36 @@ pub const Table = struct {
                     continue;
                 }
                 if (!std.mem.eql(u8, &graphic.graphic_type, "png ")) return error.UnsupportedGraphicType;
-
-                const image = try png.decode(scratch_alloc, alloc, graphic.data);
-                if (flipped) mirrorRowsInPlace(image);
-                return .{
-                    .image = image,
-                    .origin_offset_x = graphic.origin_offset_x,
-                    .origin_offset_y = graphic.origin_offset_y,
-                };
+                return .{ .graphic = graphic, .flipped = flipped };
             }
+        }
+
+        /// Decodes the glyph's image at `strike`. Returns `null` if the glyph
+        /// has no graphic at this strike.
+        pub fn decodeGlyph(
+            scratch_alloc: Allocator,
+            alloc: Allocator,
+            data: []const u8,
+            strike: Strike,
+            glyph_id: u16,
+        ) (Font.ParseError || GraphicError || png.DecodeError || error{OutOfMemory})!?Image {
+            const resolved = try resolveGraphic(data, strike, glyph_id) orelse return null;
+            const image = try png.decode(scratch_alloc, alloc, resolved.graphic.data);
+            if (resolved.flipped) mirrorRowsInPlace(image);
+            return .{
+                .image = image,
+                .origin_offset_x = resolved.graphic.origin_offset_x,
+                .origin_offset_y = resolved.graphic.origin_offset_y,
+            };
+        }
+
+        pub const Dimensions = struct { width: u32, height: u32, origin_offset_x: i16, origin_offset_y: i16 };
+
+        /// `decodeGlyph`'s image size and origin without decoding the PNG.
+        pub fn glyphDimensions(data: []const u8, strike: Strike, glyph_id: u16) (Font.ParseError || GraphicError || png.DecodeError)!?Dimensions {
+            const resolved = try resolveGraphic(data, strike, glyph_id) orelse return null;
+            const size = try png.dimensions(resolved.graphic.data);
+            return .{ .width = size.width, .height = size.height, .origin_offset_x = resolved.graphic.origin_offset_x, .origin_offset_y = resolved.graphic.origin_offset_y };
         }
 
         fn mirrorRowsInPlace(image: png.Image) void {
@@ -3831,6 +3921,21 @@ pub const Table = struct {
             strike: Strike,
             glyph_id: u16,
         ) (Font.ParseError || GraphicError || png.DecodeError || error{OutOfMemory})!?Image {
+            const record = try glyphPng(cblc_data, cbdt_data, strike, glyph_id) orelse return null;
+            const image = try png.decode(scratch_alloc, alloc, record.png_data);
+            return .{ .image = image, .hori_bearing_x = record.hori_bearing_x, .hori_bearing_y = record.hori_bearing_y };
+        }
+
+        pub const Dimensions = struct { width: u32, height: u32, hori_bearing_x: i8, hori_bearing_y: i8 };
+
+        /// `decodeGlyph`'s image size and bearings without decoding the PNG.
+        pub fn glyphDimensions(cblc_data: []const u8, cbdt_data: []const u8, strike: Strike, glyph_id: u16) (Font.ParseError || GraphicError || png.DecodeError)!?Dimensions {
+            const record = try glyphPng(cblc_data, cbdt_data, strike, glyph_id) orelse return null;
+            const size = try png.dimensions(record.png_data);
+            return .{ .width = size.width, .height = size.height, .hori_bearing_x = record.hori_bearing_x, .hori_bearing_y = record.hori_bearing_y };
+        }
+
+        fn glyphPng(cblc_data: []const u8, cbdt_data: []const u8, strike: Strike, glyph_id: u16) (Font.ParseError || GraphicError)!?struct { png_data: []const u8, hori_bearing_x: i8, hori_bearing_y: i8 } {
             const header = try findIndexSubtable(cblc_data, strike, glyph_id) orelse return null;
             const range = try glyphRecordRange(cblc_data, header, glyph_id) orelse return null;
             if (range.start > range.end or range.end > cbdt_data.len) return error.InvalidTableFormat;
@@ -3848,10 +3953,7 @@ pub const Table = struct {
             const png_len = std.mem.readInt(u32, record[metrics_size..][0..4], .big);
             const png_data_start = metrics_size + 4;
             if (@as(u64, png_data_start) + png_len > record.len) return error.UnexpectedEndOfData;
-            const png_data = record[png_data_start..][0..png_len];
-
-            const image = try png.decode(scratch_alloc, alloc, png_data);
-            return .{ .image = image, .hori_bearing_x = hori_bearing_x, .hori_bearing_y = hori_bearing_y };
+            return .{ .png_data = record[png_data_start..][0..png_len], .hori_bearing_x = hori_bearing_x, .hori_bearing_y = hori_bearing_y };
         }
     };
 

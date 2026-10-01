@@ -38,42 +38,53 @@ pub fn upscale(x: i32) i32 {
 /// Composites a flat op list (painter's-algorithm order, src-over) into a
 /// single RGBA canvas sized to the union of all layers — shared by
 /// `rasterizeColr`'s top-level result and `renderSubgraph`'s
-/// `PaintComposite` sub-graph rendering.
+/// `PaintComposite` sub-graph rendering. A `clip` rect (y up, `top` and
+/// `right` exclusive) fixes the canvas to it instead.
 pub fn compositeOpsToCanvas(
     allocator: std.mem.Allocator,
     ops: []const DrawOp,
     coverage_contrast: CoverageContrast,
+    clip: ?PixelRect,
 ) RasterizeColrError!BitmapRgba8bit {
     const coverage_lut = coverage_contrast.lut();
-    if (ops.len == 0) {
+    if (ops.len == 0 and clip == null) {
         return .{ .width = 0, .rows = 0, .left = 0, .top = 0, .pixels_row_major = try allocator.alloc(u8, 0) };
     }
 
-    var union_left: i32 = std.math.maxInt(i32);
-    var union_top: i32 = std.math.minInt(i32);
-    var union_right: i32 = std.math.minInt(i32);
-    var union_bottom: i32 = std.math.maxInt(i32);
-    for (ops) |op| {
-        const b = op.bitmap;
-        union_left = @min(union_left, b.left);
-        union_top = @max(union_top, b.top);
-        union_right = @max(union_right, b.left + @as(i32, @intCast(b.width)));
-        union_bottom = @min(union_bottom, b.top - @as(i32, @intCast(b.rows)));
-    }
+    const canvas: PixelRect = clip orelse blk: {
+        var rect: PixelRect = .{ .left = std.math.maxInt(i32), .top = std.math.minInt(i32), .right = std.math.minInt(i32), .bottom = std.math.maxInt(i32) };
+        for (ops) |op| {
+            const b = op.bitmap;
+            rect.left = @min(rect.left, b.left);
+            rect.top = @max(rect.top, b.top);
+            rect.right = @max(rect.right, b.left + @as(i32, @intCast(b.width)));
+            rect.bottom = @min(rect.bottom, b.top - @as(i32, @intCast(b.rows)));
+        }
+        break :blk rect;
+    };
+    const union_left = canvas.left;
+    const union_top = canvas.top;
 
-    const width: u32 = @intCast(union_right - union_left);
-    const rows: u32 = @intCast(union_top - union_bottom);
+    const width: u32 = @intCast(canvas.right - canvas.left);
+    const rows: u32 = @intCast(canvas.top - canvas.bottom);
     const pixels = try allocator.alloc(u8, @as(usize, width) * @as(usize, rows) * 4);
     @memset(pixels, 0);
 
     for (ops) |op| {
         const b = op.bitmap;
-        const dst_x0: usize = @intCast(b.left - union_left);
-        const dst_y0: usize = @intCast(union_top - b.top);
-        var row: usize = 0;
-        while (row < b.rows) : (row += 1) {
-            var col: usize = 0;
-            while (col < b.width) : (col += 1) {
+        const op_right = b.left + @as(i32, @intCast(b.width));
+        const op_bottom = b.top - @as(i32, @intCast(b.rows));
+        if (b.left >= canvas.right or op_right <= canvas.left or b.top <= canvas.bottom or op_bottom >= canvas.top) continue;
+        const col_start: usize = @intCast(@max(0, canvas.left - b.left));
+        const col_end: usize = @intCast(@min(b.width, canvas.right - b.left));
+        const row_start: usize = @intCast(@max(0, b.top - canvas.top));
+        const row_end: usize = @intCast(@min(b.rows, b.top - canvas.bottom));
+        const dst_x0: isize = b.left - union_left;
+        const dst_y0: isize = union_top - b.top;
+        var row: usize = row_start;
+        while (row < row_end) : (row += 1) {
+            var col: usize = col_start;
+            while (col < col_end) : (col += 1) {
                 const coverage = coverage_lut[b.pixels_row_major[row * b.width + col]];
                 if (coverage == 0) continue;
 
@@ -114,7 +125,7 @@ pub fn compositeOpsToCanvas(
                 if (resolved.alpha <= 0) continue;
 
                 const src_alpha = resolved.alpha * (@as(f32, @floatFromInt(coverage)) / 255.0);
-                const px = ((dst_y0 + row) * width + (dst_x0 + col)) * 4;
+                const px = (@as(usize, @intCast(dst_y0 + @as(isize, @intCast(row)))) * width + @as(usize, @intCast(dst_x0 + @as(isize, @intCast(col))))) * 4;
                 const dst: Rgba = .{
                     .r = pixels[px],
                     .g = pixels[px + 1],
@@ -132,6 +143,8 @@ pub fn compositeOpsToCanvas(
 
     return .{ .width = width, .rows = rows, .left = union_left, .top = union_top, .pixels_row_major = pixels };
 }
+
+pub const PixelRect = struct { left: i32, top: i32, right: i32, bottom: i32 };
 
 /// `FT_MulFix`: `round(|a * b| / 65536)`, sign of `a * b`.
 pub fn ftMulFix(a: i32, b: i32) i32 {

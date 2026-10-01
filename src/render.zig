@@ -129,6 +129,7 @@ pub const Renderer = struct {
     /// Private DICT hints are several hundred bytes.
     cff_context: ?*parsing.Table.cff.Context,
     cff2_data: ?[]const u8,
+    cff2_context: ?parsing.Table.cff2.Context,
     colr_data: ?[]const u8,
     cpal_data: ?[]const u8,
     sbix_data: ?[]const u8,
@@ -221,6 +222,7 @@ pub const Renderer = struct {
             .cff_data = font.tableData(.{ 'C', 'F', 'F', ' ' }),
             .cff_context = cff_context,
             .cff2_data = font.tableData(.{ 'C', 'F', 'F', '2' }),
+            .cff2_context = if (font.tableData(.{ 'C', 'F', 'F', '2' })) |cff2_table| parsing.Table.cff2.Context.init(cff2_table) catch null else null,
             .colr_data = font.tableData(.{ 'C', 'O', 'L', 'R' }),
             .cpal_data = font.tableData(.{ 'C', 'P', 'A', 'L' }),
             .sbix_data = font.tableData(.{ 's', 'b', 'i', 'x' }),
@@ -436,8 +438,8 @@ pub const Renderer = struct {
             const outline = try ctx.outline(scratch_allocator, glyph_id);
             defer scratch_allocator.free(outline.segments);
             return rasterization.rasterizeCffOutline(scratch_allocator, output_allocator, outline, units_per_em, self.ppem, phase, self.embolden, want_pixels, self.coverage_lut);
-        } else if (self.cff2_data) |cff2_table| {
-            const outline = try parsing.Table.cff2.outline(scratch_allocator, cff2_table, glyph_id, self.normalized);
+        } else if (self.cff2_context) |*ctx| {
+            const outline = try ctx.outline(scratch_allocator, glyph_id, self.normalized);
             defer scratch_allocator.free(outline.segments);
             return rasterization.rasterizeCffOutline(scratch_allocator, output_allocator, outline, units_per_em, self.ppem, phase, self.embolden, want_pixels, self.coverage_lut);
         } else {
@@ -491,20 +493,7 @@ pub const Renderer = struct {
         }
 
         if (self.sbix_data) |sbix_table| {
-            var fallback: ?rasterization.SbixFallbackOutline = null;
-            if (self.glyf_data) |glyf_table| {
-                if (self.loca_data) |loca_table| {
-                    fallback = .{
-                        .glyf_data = glyf_table,
-                        .loca_data = loca_table,
-                        .index_to_loc_format = self.head.index_to_loc_format,
-                        .hmtx_data = self.hmtx_data,
-                        .number_of_h_metrics = self.number_of_h_metrics,
-                        .units_per_em = self.head.units_per_em,
-                    };
-                }
-            }
-            if (try rasterization.rasterizeSbix(scratch_allocator, output_allocator, sbix_table, ppem_u16, glyph_id, fallback)) |bitmap| {
+            if (try rasterization.rasterizeSbix(scratch_allocator, output_allocator, sbix_table, ppem_u16, glyph_id, self.sbixFallbackOutline())) |bitmap| {
                 return .{ .bitmap = bitmap, .is_color = true };
             }
         }
@@ -526,9 +515,9 @@ pub const Renderer = struct {
     /// pack an atlas) before deciding which glyphs actually get drawn. The
     /// box is computed by the same grid fit the rasterizer uses, so it is
     /// identical to the one `renderGlyph` reports.
-    /// Color glyphs (COLR/sbix/CBDT) have no outline to measure, so they are
-    /// rasterized into `scratch_allocator` and thrown away; only outline
-    /// fonts actually skip the work.
+    /// sbix/CBDT boxes come from the PNG header and COLRv1 ones from the
+    /// ClipList; only a COLR glyph without a ClipBox is rasterized into
+    /// `scratch_allocator` and thrown away.
     pub fn glyphBounds(
         self: *Renderer,
         glyph_id: u16,
@@ -537,20 +526,58 @@ pub const Renderer = struct {
     ) RenderError!GlyphBounds {
         if (glyph_id >= self.num_glyphs) return .{ .width = 0, .rows = 0, .left = 0, .top = 0, .is_color = false };
 
-        if (self.colr_data != null or self.sbix_data != null or self.cbdt_data != null) {
-            const rendered = try self.renderGlyph(glyph_id, phase, scratch_allocator, scratch_allocator);
-            defer rendered.deinit(scratch_allocator);
-            return .{
-                .width = rendered.bitmap.width,
-                .rows = rendered.bitmap.rows,
-                .left = rendered.bitmap.left,
-                .top = rendered.bitmap.top,
-                .is_color = rendered.is_color,
-            };
+        const ppem_u16 = rasterization.roundedPpem(self.ppem);
+
+        if (self.colr_data) |colr_table| {
+            if (self.cpal_data) |cpal_table| {
+                if (self.colrOutlineSource()) |source| {
+                    const normalized = if (anyNonDefault(self.normalized)) self.normalized else &.{};
+                    if (try rasterization.colrClipBounds(colr_table, self.head.units_per_em, self.ppem, glyph_id, normalized)) |box| return colorBounds(box);
+                    if (try rasterization.rasterizeColr(
+                        scratch_allocator,
+                        scratch_allocator,
+                        colr_table,
+                        cpal_table,
+                        source,
+                        self.head.units_per_em,
+                        self.ppem,
+                        glyph_id,
+                        .{ .normalized_coords = normalized },
+                    )) |bitmap| {
+                        defer bitmap.deinit(scratch_allocator);
+                        return colorBounds(bitmap);
+                    }
+                }
+            }
+        }
+
+        if (self.sbix_data) |sbix_table| {
+            if (try rasterization.sbixBounds(sbix_table, ppem_u16, glyph_id, self.sbixFallbackOutline())) |box| return colorBounds(box);
+        }
+
+        if (self.cblc_data) |cblc_table| {
+            if (self.cbdt_data) |cbdt_table| {
+                if (try rasterization.cbdtBounds(cblc_table, cbdt_table, ppem_u16, glyph_id)) |box| return colorBounds(box);
+            }
         }
 
         const mask = try self.renderOutline(glyph_id, phase, scratch_allocator, scratch_allocator, false);
         return .{ .width = mask.width, .rows = mask.rows, .left = mask.left, .top = mask.top, .is_color = false };
+    }
+
+    fn colorBounds(box: rasterization.BitmapRgba8bit) GlyphBounds {
+        return .{ .width = box.width, .rows = box.rows, .left = box.left, .top = box.top, .is_color = true };
+    }
+
+    fn sbixFallbackOutline(self: Renderer) ?rasterization.SbixFallbackOutline {
+        return .{
+            .glyf_data = self.glyf_data orelse return null,
+            .loca_data = self.loca_data orelse return null,
+            .index_to_loc_format = self.head.index_to_loc_format,
+            .hmtx_data = self.hmtx_data,
+            .number_of_h_metrics = self.number_of_h_metrics,
+            .units_per_em = self.head.units_per_em,
+        };
     }
 
     /// Rasterizes and positions every glyph in a shaped `buffer`, walking

@@ -83,6 +83,55 @@ fn paletteColor(plte: []const u8, trns: []const u8, index: u8) DecodeError![4]u8
     return .{ plte[p], plte[p + 1], plte[p + 2], alpha };
 }
 
+const Ihdr = struct { width: u32, height: u32, bit_depth: u8, color_type: ColorType };
+
+fn parseIhdr(chunk_data: []const u8) DecodeError!Ihdr {
+    if (chunk_data.len < 13) return error.TruncatedChunk;
+    const width = std.mem.readInt(u32, chunk_data[0..4], .big);
+    const height = std.mem.readInt(u32, chunk_data[4..8], .big);
+    const bit_depth = chunk_data[8];
+    const color_type: ColorType = switch (chunk_data[9]) {
+        0 => .grayscale,
+        2 => .truecolor,
+        3 => .indexed,
+        4 => .grayscale_alpha,
+        6 => .truecolor_alpha,
+        else => return error.UnsupportedColorType,
+    };
+    const interlace = chunk_data[12];
+    if (color_type == .indexed) {
+        if (bit_depth != 1 and bit_depth != 2 and bit_depth != 4 and bit_depth != 8) return error.UnsupportedBitDepth;
+    } else if (bit_depth != 8) return error.UnsupportedBitDepth;
+    if (interlace != 0) return error.UnsupportedInterlace;
+    if (width == 0 or height == 0 or width > max_dimension or height > max_dimension) return error.DimensionsTooLarge;
+    return .{ .width = width, .height = height, .bit_depth = bit_depth, .color_type = color_type };
+}
+
+/// The image size `decode` would report, read from IHDR alone. Pixel data
+/// isn't inflated, so a corrupt IDAT that `decode` rejects still passes here.
+pub fn dimensions(data: []const u8) DecodeError!struct { width: u32, height: u32 } {
+    if (data.len < 8 or !std.mem.eql(u8, data[0..8], &png_signature)) return error.InvalidSignature;
+    var pos: usize = 8;
+    while (pos + 8 <= data.len) {
+        const length = std.mem.readInt(u32, data[pos..][0..4], .big);
+        const chunk_type = data[pos + 4 ..][0..4];
+        const data_start = pos + 8;
+        if (@as(u64, data_start) + length + 4 > data.len) return error.TruncatedChunk;
+        if (std.mem.eql(u8, chunk_type, "IEND")) break;
+        if (std.mem.eql(u8, chunk_type, "IHDR")) {
+            const chunk_data = data[data_start..][0..length];
+            var crc_hasher = std.hash.Crc32.init();
+            crc_hasher.update(chunk_type);
+            crc_hasher.update(chunk_data);
+            if (crc_hasher.final() != std.mem.readInt(u32, data[data_start + length ..][0..4], .big)) return error.ChecksumMismatch;
+            const ihdr = try parseIhdr(chunk_data);
+            return .{ .width = ihdr.width, .height = ihdr.height };
+        }
+        pos = data_start + length + 4;
+    }
+    return error.MissingIhdr;
+}
+
 /// `scratch_allocator` backs temp buffers (compressed IDAT bytes,
 /// decompressed rows, pre-filter output) freed before this returns;
 /// `allocator` backs the returned `Image.pixels`, owned by the caller.
@@ -115,24 +164,11 @@ pub fn decode(scratch_allocator: std.mem.Allocator, allocator: std.mem.Allocator
         if (crc_hasher.final() != expected_crc) return error.ChecksumMismatch;
 
         if (std.mem.eql(u8, chunk_type, "IHDR")) {
-            if (chunk_data.len < 13) return error.TruncatedChunk;
-            width = std.mem.readInt(u32, chunk_data[0..4], .big);
-            height = std.mem.readInt(u32, chunk_data[4..8], .big);
-            bit_depth = chunk_data[8];
-            color_type = switch (chunk_data[9]) {
-                0 => .grayscale,
-                2 => .truecolor,
-                3 => .indexed,
-                4 => .grayscale_alpha,
-                6 => .truecolor_alpha,
-                else => return error.UnsupportedColorType,
-            };
-            const interlace = chunk_data[12];
-            if (color_type == .indexed) {
-                if (bit_depth != 1 and bit_depth != 2 and bit_depth != 4 and bit_depth != 8) return error.UnsupportedBitDepth;
-            } else if (bit_depth != 8) return error.UnsupportedBitDepth;
-            if (interlace != 0) return error.UnsupportedInterlace;
-            if (width == 0 or height == 0 or width > max_dimension or height > max_dimension) return error.DimensionsTooLarge;
+            const ihdr = try parseIhdr(chunk_data);
+            width = ihdr.width;
+            height = ihdr.height;
+            bit_depth = ihdr.bit_depth;
+            color_type = ihdr.color_type;
             seen_ihdr = true;
         } else if (std.mem.eql(u8, chunk_type, "PLTE")) {
             if (!seen_ihdr) return error.MissingIhdr;

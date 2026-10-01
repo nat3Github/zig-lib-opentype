@@ -111,7 +111,7 @@ pub const ColrWalker = struct {
             self.ops = saved_ops;
         }
         try self.walkPaint(reader, matrix, depth);
-        return common.compositeOpsToCanvas(self.scratch_allocator, self.ops.items, self.coverage_contrast);
+        return common.compositeOpsToCanvas(self.scratch_allocator, self.ops.items, self.coverage_contrast, null);
     }
 
     fn delta(self: ColrWalker, var_index_base: u32, field: u32) f64 {
