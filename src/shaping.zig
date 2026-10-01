@@ -230,6 +230,8 @@ pub const Plan = struct {
     is_myanmar: bool,
     is_use: bool,
     is_use_arabic_joining: bool,
+    /// The legacy `kern` table, when hb's plan would apply it.
+    kern_data: ?[]const u8,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -329,7 +331,9 @@ pub const Plan = struct {
         for (default_features) |tag| {
             // hb's common_features: mark attachment doesn't step over joiners.
             const manual_joiners = std.mem.eql(u8, &tag, "mark") or std.mem.eql(u8, &tag, "mkmk");
-            try map_builder.enableFeature(tag, .{ .global = true, .manual_zwnj = manual_joiners, .manual_zwj = manual_joiners }, 1);
+            // hb's F_GLOBAL_HAS_FALLBACK: legacy `kern` needs the mask too.
+            const has_fallback = std.mem.eql(u8, &tag, &tag_kern);
+            try map_builder.enableFeature(tag, .{ .global = true, .has_fallback = has_fallback, .manual_zwnj = manual_joiners, .manual_zwj = manual_joiners }, 1);
         }
         for (extra_features) |feature| try map_builder.enableFeature(feature.tag, .{}, feature.value);
         if (is_hangul) try overrideFeaturesHangul(&map_builder);
@@ -351,6 +355,15 @@ pub const Plan = struct {
         const caches = try allocator.create(common.PlanCaches);
         caches.* = .{};
 
+        // hb_ot_shape_plan_t::init0: legacy kern runs when GPOS doesn't kern
+        // and the shaper does fallback positioning.
+        const script_fallback_position = !(indic_config != null or is_khmer or is_myanmar or is_thai or is_lao or is_use);
+        const has_gpos_kern = font.tableData(map_mod.table_tag_gpos) != null and map.getFeatureIndex(1, tag_kern) != null;
+        const kern_data = font.tableData(tag_kern);
+        const apply_kern = script_fallback_position and !has_gpos_kern and
+            (direction == .left_to_right or direction == .right_to_left) and
+            kern_data != null and parsing.Table.kern.iterate(kern_data.?) != null;
+
         return .{
             .map = map,
             .cmap = cmap,
@@ -365,6 +378,7 @@ pub const Plan = struct {
             .is_myanmar = is_myanmar,
             .is_use = is_use,
             .is_use_arabic_joining = is_use_arabic_joining,
+            .kern_data = if (apply_kern) kern_data else null,
         };
     }
 
@@ -533,6 +547,7 @@ fn shapeWithPlanImpl(
     // hb initializes masks before any preprocessing, so glyphs inserted or
     // decomposed later inherit them.
     appendCodepointsFormingClusters(&buffer, codepoints, map.global_mask);
+    buffer.enter();
 
     const cmap = plan.cmap;
     const indic_config = plan.indic_config;
@@ -607,6 +622,7 @@ fn shapeWithPlanImpl(
             try applyStage(font, map, 1, gdef_classdef, &buffer, direction, stage);
         }
     }
+    if (plan.kern_data) |kern_data| apply_mod.applyLegacyKern(kern_data, &buffer, gdef_classdef, map.getMask(tag_kern).mask, direction);
     if (zero_marks_late) zeroMarkWidthsByGdef(&buffer, gdef_classdef);
     // hb_ot_position_complex: ignorables lose their advance before mark
     // offsets are resolved, so a mark past one still lands on its base.
@@ -629,6 +645,7 @@ fn shapeWithPlanImpl(
 }
 
 const tag_rtlm = Tag{ 'r', 't', 'l', 'm' };
+const tag_kern = Tag{ 'k', 'e', 'r', 'n' };
 const tag_frac = Tag{ 'f', 'r', 'a', 'c' };
 const tag_numr = Tag{ 'n', 'u', 'm', 'r' };
 const tag_dnom = Tag{ 'd', 'n', 'o', 'm' };

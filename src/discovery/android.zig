@@ -136,10 +136,9 @@ const FileCoverage = struct {
         defer self.allocator.free(bytes);
 
         if (bytes.len >= 4 and std.mem.eql(u8, bytes[0..4], "ttcf")) {
-            const collection = parsing.Collection.parse(self.allocator, bytes) catch return false;
-            defer collection.deinit(self.allocator);
-            if (font_index >= collection.fonts.len) return false;
-            return fontCovers(collection.fonts[font_index], codepoint);
+            const font = parsing.Collection.parseFace(self.allocator, bytes, font_index) catch return false;
+            defer font.deinit(self.allocator);
+            return fontCovers(font, codepoint);
         }
 
         const font = parsing.Font.parse(self.allocator, bytes) catch return false;

@@ -27,8 +27,17 @@ pub const ColrWalker = struct {
     palette_index: u16,
     foreground_color: Rgba,
     source: OutlineSource,
+    /// Drives the Var* paint formats; empty is the default instance.
+    normalized_coords: []const f32 = &.{},
     coverage_contrast: rasterization.CoverageContrast = .{},
     ops: std.ArrayList(DrawOp) = .empty,
+    /// Layer geometry is clamped to this many pixels around the origin, so a
+    /// degenerate transform (skew near 90°, huge scale) can't ask for a
+    /// screen-sized bitmap per layer. `rasterizeColr` sets it from ppem.
+    max_extent_px: f64 = 1 << 14,
+    /// hb's HB_MAX_GRAPH_EDGE_COUNT: the depth cap alone still lets
+    /// PaintColrLayers fan out 255-wide at every level.
+    edges_left: u32 = 2048,
 
     pub fn deinit(self: *ColrWalker) void {
         freeOps(self.scratch_allocator, self.ops.items);
@@ -40,7 +49,7 @@ pub const ColrWalker = struct {
     /// (`COLR`/`CPAL` spec, `LayerRecord.paletteIndex`/`PaintSolid.
     /// PaletteIndex`) — real fonts commonly use it for outline/ink layers
     /// meant to always match surrounding text color.
-    pub fn resolvedColor(self: ColrWalker, palette_entry_index: u16, alpha_raw: i16) parsing.Font.ParseError!struct { color: Rgba, alpha: f32 } {
+    pub fn resolvedColor(self: ColrWalker, palette_entry_index: u16, alpha_value: f64) parsing.Font.ParseError!struct { color: Rgba, alpha: f32 } {
         const color = if (palette_entry_index == 0xFFFF) blk: {
             break :blk self.foreground_color;
         } else blk: {
@@ -48,23 +57,29 @@ pub const ColrWalker = struct {
             if (palette_entry_index >= colors.len) return error.InvalidTableFormat;
             break :blk Rgba.fromCpal(colors[palette_entry_index]);
         };
-        var alpha: f32 = @as(f32, @floatFromInt(alpha_raw)) / 16384.0;
-        alpha = @max(0.0, @min(1.0, alpha));
-        return .{ .color = color, .alpha = alpha };
+        return .{ .color = color, .alpha = @floatCast(std.math.clamp(alpha_value, 0, 1)) };
     }
 
     fn outlineBitmap(self: ColrWalker, glyph_id: u16, matrix: Affine) RasterizeColrError!Bitmap8bit {
         switch (self.source) {
             .glyf => |g| {
-                const outline = try parsing.Table.glyf.outline(self.scratch_allocator, g.glyf_data, g.loca_data, g.index_to_loc_format, glyph_id);
+                const outline = if (g.variation) |v|
+                    try parsing.Table.glyf.outlineVaried(self.scratch_allocator, g.glyf_data, g.loca_data, g.index_to_loc_format, v.hmtx_data, v.number_of_h_metrics, v.gvar_header, v.gvar_data, glyph_id, v.normalized_coords)
+                else
+                    try parsing.Table.glyf.outline(self.scratch_allocator, g.glyf_data, g.loca_data, g.index_to_loc_format, glyph_id);
                 defer self.scratch_allocator.free(outline.points);
                 defer self.scratch_allocator.free(outline.end_points_of_contours);
-                return rasterizeGlyfAffine(self.scratch_allocator, outline, matrix);
+                return rasterizeGlyfAffine(self.scratch_allocator, outline, matrix, self.max_extent_px);
             },
             .cff => |c| {
                 const outline = try parsing.Table.cff.outline(self.scratch_allocator, c.cff_data, glyph_id);
                 defer self.scratch_allocator.free(outline.segments);
-                return rasterizeCffAffine(self.scratch_allocator, outline, matrix);
+                return rasterizeCffAffine(self.scratch_allocator, outline, matrix, self.max_extent_px);
+            },
+            .cff2 => |c| {
+                const outline = try parsing.Table.cff2.outline(self.scratch_allocator, c.cff2_data, glyph_id, c.normalized_coords);
+                defer self.scratch_allocator.free(outline.segments);
+                return rasterizeCffAffine(self.scratch_allocator, outline, matrix, self.max_extent_px);
             },
         }
     }
@@ -99,13 +114,38 @@ pub const ColrWalker = struct {
         return common.compositeOpsToCanvas(self.scratch_allocator, self.ops.items, self.coverage_contrast);
     }
 
+    fn delta(self: ColrWalker, var_index_base: u32, field: u32) f64 {
+        if (var_index_base == parsing.Table.COLR.no_variation) return 0;
+        return parsing.Table.COLR.variationDelta(self.colr_data, var_index_base +% field, self.normalized_coords);
+    }
+
+    /// Every gradient and transform paint keeps its numeric fields as
+    /// 16-bit values from byte 4; the Var* format (base + 1) appends a
+    /// varIndexBase after them whose field `i` is delta index `base + i`.
+    /// Values are raw (font units or unscaled F2Dot14) with deltas added.
+    fn paintFields(self: ColrWalker, reader: parsing.Table.COLR.PaintReader, format: u8) parsing.Font.ParseError![6]f64 {
+        const count: u32 = switch (format & ~@as(u8, 1)) {
+            4, 6 => 6,
+            8, 18, 30 => 4,
+            22, 26 => 3,
+            14, 16, 28 => 2,
+            20, 24 => 1,
+            else => unreachable,
+        };
+        const var_index_base = if (format & 1 == 1) try reader.u32At(4 + 2 * count) else parsing.Table.COLR.no_variation;
+        var values: [6]f64 = @splat(0);
+        for (values[0..count], 0..) |*value, i| value.* = @as(f64, @floatFromInt(try reader.i16At(4 + 2 * @as(u32, @intCast(i))))) + self.delta(var_index_base, @intCast(i));
+        return values;
+    }
+
     /// `ColorLine` (`COLR` spec): extend mode (pad/repeat/reflect) + a
     /// `ColorStop[numColorStops]` array, `stopOffset`(F2Dot14) +
     /// `paletteIndex`(uint16) + `alpha`(F2Dot14) each, 6 bytes/stop.
     /// `null` for an invalid extend value or zero stops — spec's
     /// "ill-formed, must not be rendered" case for a gradient's color
     /// line. Caller owns the returned slice.
-    fn readColorLine(self: *ColrWalker, reader: parsing.Table.COLR.PaintReader) RasterizeColrError!?struct { extend: u8, stops: []const GradientStop } {
+    /// `VarColorLine` stops are 10 bytes, a varIndexBase after `alpha`.
+    fn readColorLine(self: *ColrWalker, reader: parsing.Table.COLR.PaintReader, variable: bool) RasterizeColrError!?struct { extend: u8, stops: []const GradientStop } {
         const extend = try reader.u8At(0);
         if (extend > 2) return null;
         const num_stops = try reader.u16At(1);
@@ -114,14 +154,22 @@ pub const ColrWalker = struct {
         var stops: std.ArrayList(GradientStop) = try .initCapacity(self.scratch_allocator, num_stops);
         errdefer stops.deinit(self.scratch_allocator);
         var i: u32 = 0;
+        const stop_size: u32 = if (variable) 10 else 6;
         while (i < num_stops) : (i += 1) {
-            const rel = 3 + i * 6;
-            const stop_offset = f2dot14(try reader.i16At(rel));
+            const rel = 3 + i * stop_size;
+            const var_index_base = if (variable) try reader.u32At(rel + 6) else parsing.Table.COLR.no_variation;
+            const stop_offset = f2dot14(@as(f64, @floatFromInt(try reader.i16At(rel))) + self.delta(var_index_base, 0));
             const palette_index = try reader.u16At(rel + 2);
-            const alpha_raw = try reader.i16At(rel + 4);
-            const resolved = try self.resolvedColor(palette_index, alpha_raw);
+            const alpha = f2dot14(@as(f64, @floatFromInt(try reader.i16At(rel + 4))) + self.delta(var_index_base, 1));
+            const resolved = try self.resolvedColor(palette_index, alpha);
             stops.appendAssumeCapacity(.{ .offset = stop_offset, .color = resolved.color, .alpha = resolved.alpha });
         }
+        // Variations can reorder stops, and fonts may ship them unsorted.
+        std.mem.sort(GradientStop, stops.items, {}, struct {
+            fn lessThan(_: void, a: GradientStop, b: GradientStop) bool {
+                return a.offset < b.offset;
+            }
+        }.lessThan);
         return .{ .extend = extend, .stops = try stops.toOwnedSlice(self.scratch_allocator) };
     }
 
@@ -134,26 +182,15 @@ pub const ColrWalker = struct {
     fn gradientPaintFor(self: *ColrWalker, format: u8, reader: parsing.Table.COLR.PaintReader, matrix: Affine) RasterizeColrError!?CoverageMaskFillSource {
         const inverse = matrix.invert() orelse return null;
         const colorline_off = (try reader.childOffsetAt(1)) orelse return null;
-        const line = (try self.readColorLine(reader.at(colorline_off))) orelse return null;
+        const v = try self.paintFields(reader, format);
+        const line = (try self.readColorLine(reader.at(colorline_off), format & 1 == 1)) orelse return null;
         errdefer self.scratch_allocator.free(line.stops);
 
-        const geometry: GradientGeometry = switch (format) {
-            4 => .{ .linear = .{
-                .p0 = .{ .x = @floatFromInt(try reader.i16At(4)), .y = @floatFromInt(try reader.i16At(6)) },
-                .p1 = .{ .x = @floatFromInt(try reader.i16At(8)), .y = @floatFromInt(try reader.i16At(10)) },
-                .p2 = .{ .x = @floatFromInt(try reader.i16At(12)), .y = @floatFromInt(try reader.i16At(14)) },
-            } },
-            6 => .{ .radial = .{
-                .c0 = .{ .x = @floatFromInt(try reader.i16At(4)), .y = @floatFromInt(try reader.i16At(6)) },
-                .r0 = @floatFromInt(try reader.i16At(8)),
-                .c1 = .{ .x = @floatFromInt(try reader.i16At(10)), .y = @floatFromInt(try reader.i16At(12)) },
-                .r1 = @floatFromInt(try reader.i16At(14)),
-            } },
-            8 => .{ .sweep = .{
-                .center = .{ .x = @floatFromInt(try reader.i16At(4)), .y = @floatFromInt(try reader.i16At(6)) },
-                .start_deg = f2dot14(try reader.i16At(8)) * 180.0,
-                .end_deg = f2dot14(try reader.i16At(10)) * 180.0,
-            } },
+        const geometry: GradientGeometry = switch (format & ~@as(u8, 1)) {
+            4 => .{ .linear = .{ .p0 = .{ .x = v[0], .y = v[1] }, .p1 = .{ .x = v[2], .y = v[3] }, .p2 = .{ .x = v[4], .y = v[5] } } },
+            6 => .{ .radial = .{ .c0 = .{ .x = v[0], .y = v[1] }, .r0 = v[2], .c1 = .{ .x = v[3], .y = v[4] }, .r1 = v[5] } },
+            // Sweep angles carry a 180° bias (hb's `(angle + 1) * HB_PI`).
+            8 => .{ .sweep = .{ .center = .{ .x = v[0], .y = v[1] }, .start_deg = (f2dot14(v[2]) + 1) * 180.0, .end_deg = (f2dot14(v[3]) + 1) * 180.0 } },
             else => unreachable,
         };
 
@@ -161,65 +198,30 @@ pub const ColrWalker = struct {
     }
 
     fn localAffineFor(self: ColrWalker, format: u8, reader: parsing.Table.COLR.PaintReader) parsing.Font.ParseError!?Affine {
-        _ = self;
-        return switch (format) {
-            12 => blk: { // PaintTransform
-                const transform_off = (try reader.childOffsetAt(4)) orelse break :blk null;
+        switch (format) {
+            12, 13 => { // PaintTransform, PaintVarTransform: Fixed fields, varIndexBase inside the Affine2x3.
+                const transform_off = (try reader.childOffsetAt(4)) orelse return null;
                 const t = reader.at(transform_off);
-                break :blk Affine{
-                    .xx = @as(f64, @floatFromInt(try t.i32At(0))) / 65536.0,
-                    .yx = @as(f64, @floatFromInt(try t.i32At(4))) / 65536.0,
-                    .xy = @as(f64, @floatFromInt(try t.i32At(8))) / 65536.0,
-                    .yy = @as(f64, @floatFromInt(try t.i32At(12))) / 65536.0,
-                    .dx = @as(f64, @floatFromInt(try t.i32At(16))) / 65536.0,
-                    .dy = @as(f64, @floatFromInt(try t.i32At(20))) / 65536.0,
-                };
+                const var_index_base = if (format == 13) try t.u32At(24) else parsing.Table.COLR.no_variation;
+                var m: [6]f64 = undefined;
+                for (&m, 0..) |*value, i| value.* = (@as(f64, @floatFromInt(try t.i32At(@intCast(i * 4)))) + self.delta(var_index_base, @intCast(i))) / 65536.0;
+                return .{ .xx = m[0], .yx = m[1], .xy = m[2], .yy = m[3], .dx = m[4], .dy = m[5] };
             },
-            14 => Affine.translate( // PaintTranslate
-                @floatFromInt(try reader.i16At(4)),
-                @floatFromInt(try reader.i16At(6)),
-            ),
-            16 => blk: { // PaintScale
-                const sx = f2dot14(try reader.i16At(4));
-                const sy = f2dot14(try reader.i16At(6));
-                break :blk Affine.scale(sx, sy);
-            },
-            18 => blk: { // PaintScaleAroundCenter
-                const sx = f2dot14(try reader.i16At(4));
-                const sy = f2dot14(try reader.i16At(6));
-                const cx: f64 = @floatFromInt(try reader.i16At(8));
-                const cy: f64 = @floatFromInt(try reader.i16At(10));
-                break :blk Affine.aroundCenter(cx, cy, Affine.scale(sx, sy));
-            },
-            20 => blk: { // PaintScaleUniform
-                const s = f2dot14(try reader.i16At(4));
-                break :blk Affine.scale(s, s);
-            },
-            22 => blk: { // PaintScaleUniformAroundCenter
-                const s = f2dot14(try reader.i16At(4));
-                const cx: f64 = @floatFromInt(try reader.i16At(6));
-                const cy: f64 = @floatFromInt(try reader.i16At(8));
-                break :blk Affine.aroundCenter(cx, cy, Affine.scale(s, s));
-            },
-            24 => Affine.rotate(f2dot14Angle(try reader.i16At(4))), // PaintRotate
-            26 => blk: { // PaintRotateAroundCenter
-                const angle = f2dot14Angle(try reader.i16At(4));
-                const cx: f64 = @floatFromInt(try reader.i16At(6));
-                const cy: f64 = @floatFromInt(try reader.i16At(8));
-                break :blk Affine.aroundCenter(cx, cy, Affine.rotate(angle));
-            },
-            28 => Affine.skew( // PaintSkew
-                f2dot14Angle(try reader.i16At(4)),
-                f2dot14Angle(try reader.i16At(6)),
-            ),
-            30 => blk: { // PaintSkewAroundCenter
-                const xa = f2dot14Angle(try reader.i16At(4));
-                const ya = f2dot14Angle(try reader.i16At(6));
-                const cx: f64 = @floatFromInt(try reader.i16At(8));
-                const cy: f64 = @floatFromInt(try reader.i16At(10));
-                break :blk Affine.aroundCenter(cx, cy, Affine.skew(xa, ya));
-            },
-            else => null,
+            14...31 => {},
+            else => return null,
+        }
+        const v = try self.paintFields(reader, format);
+        return switch (format & ~@as(u8, 1)) {
+            14 => Affine.translate(v[0], v[1]), // PaintTranslate
+            16 => Affine.scale(f2dot14(v[0]), f2dot14(v[1])), // PaintScale
+            18 => Affine.aroundCenter(v[2], v[3], Affine.scale(f2dot14(v[0]), f2dot14(v[1]))), // PaintScaleAroundCenter
+            20 => Affine.scale(f2dot14(v[0]), f2dot14(v[0])), // PaintScaleUniform
+            22 => Affine.aroundCenter(v[1], v[2], Affine.scale(f2dot14(v[0]), f2dot14(v[0]))), // PaintScaleUniformAroundCenter
+            24 => Affine.rotate(f2dot14Angle(v[0])), // PaintRotate
+            26 => Affine.aroundCenter(v[1], v[2], Affine.rotate(f2dot14Angle(v[0]))), // PaintRotateAroundCenter
+            28 => Affine.skew(f2dot14Angle(v[0]), f2dot14Angle(v[1])), // PaintSkew
+            30 => Affine.aroundCenter(v[2], v[3], Affine.skew(f2dot14Angle(v[0]), f2dot14Angle(v[1]))), // PaintSkewAroundCenter
+            else => unreachable,
         };
     }
 
@@ -234,6 +236,8 @@ pub const ColrWalker = struct {
 
     pub fn walkPaint(self: *ColrWalker, reader: parsing.Table.COLR.PaintReader, matrix: Affine, depth: u32) RasterizeColrError!void {
         if (depth > max_paint_nesting) return error.ColrPaintNestingTooDeep;
+        if (self.edges_left == 0) return;
+        self.edges_left -= 1;
         const format = try reader.format();
 
         switch (format) {
@@ -268,13 +272,15 @@ pub const ColrWalker = struct {
                     if (color_depth > max_paint_nesting) return error.ColrPaintNestingTooDeep;
                     const color_format = try color_reader.format();
                     switch (color_format) {
-                        2 => { // PaintSolid
-                            const resolved = try self.resolvedColor(try color_reader.u16At(1), try color_reader.i16At(3));
+                        2, 3 => { // PaintSolid, PaintVarSolid
+                            const var_index_base = if (color_format == 3) try color_reader.u32At(5) else parsing.Table.COLR.no_variation;
+                            const alpha = f2dot14(@as(f64, @floatFromInt(try color_reader.i16At(3))) + self.delta(var_index_base, 0));
+                            const resolved = try self.resolvedColor(try color_reader.u16At(1), alpha);
                             break .{ .solid = .{ .color = resolved.color, .alpha = resolved.alpha } };
                         },
-                        4, 6, 8 => break (try self.gradientPaintFor(color_format, color_reader, color_matrix)) orelse return,
+                        4...9 => break (try self.gradientPaintFor(color_format, color_reader, color_matrix)) orelse return,
                         else => {
-                            const local = (try self.localAffineFor(color_format, color_reader)) orelse return; // var-solid/var-gradient/PaintComposite/unrecognized: unsupported.
+                            const local = (try self.localAffineFor(color_format, color_reader)) orelse return; // PaintComposite/unrecognized: unsupported.
                             const child_off = (try color_reader.childOffsetAt(1)) orelse return;
                             color_matrix = color_matrix.compose(local);
                             color_reader = color_reader.at(child_off);
@@ -313,20 +319,20 @@ pub const ColrWalker = struct {
                 });
             },
             else => {
-                const local = (try self.localAffineFor(format, reader)) orelse return; // unsupported format (gradient/composite/var-*): skip layer.
+                const local = (try self.localAffineFor(format, reader)) orelse return; // unsupported format: skip layer.
                 const child_off = (try reader.childOffsetAt(1)) orelse return;
                 try self.walkPaint(reader.at(child_off), matrix.compose(local), depth + 1);
             },
         }
     }
 
-    fn f2dot14(raw: i16) f64 {
-        return @as(f64, @floatFromInt(raw)) / 16384.0;
+    fn f2dot14(raw: f64) f64 {
+        return raw / 16384.0;
     }
 
     /// COLR's `Angle` encoding: value is a fraction of a half-circle
     /// (`F2Dot14` raw/16384 == degrees/180), so radians = (raw/16384) * pi.
-    fn f2dot14Angle(raw: i16) f64 {
+    fn f2dot14Angle(raw: f64) f64 {
         return f2dot14(raw) * std.math.pi;
     }
 };
@@ -421,7 +427,7 @@ pub const Affine = struct {
 /// (COLRv1 paint-graph transform composed with the ppem/upm pixel scale)
 /// instead of `rasterizeGlyf`'s isotropic fixed-point `ppem` scale —
 /// COLRv1 layers can be rotated/skewed/non-uniformly scaled per glyph.
-fn rasterizeGlyfAffine(alloc: Allocator, outline: parsing.Table.glyf.Outline, matrix: Affine) RasterizeError!Bitmap8bit {
+fn rasterizeGlyfAffine(alloc: Allocator, outline: parsing.Table.glyf.Outline, matrix: Affine, max_extent_px: f64) RasterizeError!Bitmap8bit {
     const empty = Bitmap8bit{ .width = 0, .rows = 0, .left = 0, .top = 0, .pixels_row_major = try alloc.alloc(u8, 0) };
     if (outline.points.len == 0 or outline.end_points_of_contours.len == 0) return empty;
 
@@ -429,7 +435,7 @@ fn rasterizeGlyfAffine(alloc: Allocator, outline: parsing.Table.glyf.Outline, ma
     defer alloc.free(scaled_points);
 
     for (outline.points, 0..) |pt, i| {
-        const sp = transformToScaledPoint(matrix, pt.x, pt.y);
+        const sp = transformToScaledPoint(matrix, pt.x, pt.y, max_extent_px);
         scaled_points[i] = .{ .p = sp, .on = pt.on_curve };
     }
 
@@ -438,7 +444,7 @@ fn rasterizeGlyfAffine(alloc: Allocator, outline: parsing.Table.glyf.Outline, ma
 
 /// Same pipeline as `rasterizeCff`, under an arbitrary `Affine` — see
 /// `rasterizeGlyfAffine`.
-fn rasterizeCffAffine(alloc: Allocator, outline: parsing.Table.cff.Outline, matrix: Affine) RasterizeError!Bitmap8bit {
+fn rasterizeCffAffine(alloc: Allocator, outline: parsing.Table.cff.Outline, matrix: Affine, max_extent_px: f64) RasterizeError!Bitmap8bit {
     const empty = Bitmap8bit{ .width = 0, .rows = 0, .left = 0, .top = 0, .pixels_row_major = try alloc.alloc(u8, 0) };
     if (outline.segments.len == 0) return empty;
 
@@ -453,7 +459,7 @@ fn rasterizeCffAffine(alloc: Allocator, outline: parsing.Table.cff.Outline, matr
     for (outline.segments, 0..) |segment, i| {
         switch (segment) {
             .move_to => |p| {
-                const sp = transformToScaledPoint(matrix, p.x, p.y);
+                const sp = transformToScaledPoint(matrix, p.x, p.y, max_extent_px);
                 cbox_min_x = @min(cbox_min_x, sp.x);
                 cbox_min_y = @min(cbox_min_y, sp.y);
                 cbox_max_x = @max(cbox_max_x, sp.x);
@@ -461,7 +467,7 @@ fn rasterizeCffAffine(alloc: Allocator, outline: parsing.Table.cff.Outline, matr
                 scaled[i] = .{ .move_to = sp };
             },
             .line_to => |p| {
-                const sp = transformToScaledPoint(matrix, p.x, p.y);
+                const sp = transformToScaledPoint(matrix, p.x, p.y, max_extent_px);
                 cbox_min_x = @min(cbox_min_x, sp.x);
                 cbox_min_y = @min(cbox_min_y, sp.y);
                 cbox_max_x = @max(cbox_max_x, sp.x);
@@ -469,9 +475,9 @@ fn rasterizeCffAffine(alloc: Allocator, outline: parsing.Table.cff.Outline, matr
                 scaled[i] = .{ .line_to = sp };
             },
             .curve_to => |c| {
-                const c1 = transformToScaledPoint(matrix, c.c1.x, c.c1.y);
-                const c2 = transformToScaledPoint(matrix, c.c2.x, c.c2.y);
-                const to = transformToScaledPoint(matrix, c.to.x, c.to.y);
+                const c1 = transformToScaledPoint(matrix, c.c1.x, c.c1.y, max_extent_px);
+                const c2 = transformToScaledPoint(matrix, c.c2.x, c.c2.y, max_extent_px);
+                const to = transformToScaledPoint(matrix, c.to.x, c.to.y, max_extent_px);
                 for ([_]IPoint{ c1, c2, to }) |sp| {
                     cbox_min_x = @min(cbox_min_x, sp.x);
                     cbox_min_y = @min(cbox_min_y, sp.y);
@@ -483,13 +489,12 @@ fn rasterizeCffAffine(alloc: Allocator, outline: parsing.Table.cff.Outline, matr
         }
     }
 
-    const x_min_px = cbox_min_x >> 6;
+    const fit = common.GridFit.compute(cbox_min_x, cbox_min_y, cbox_max_x, cbox_max_y);
+    const x_min_px = fit.x_min_px;
     const y_min_px = cbox_min_y >> 6;
-    const x_max_px = (cbox_max_x + 63) >> 6;
-    const y_max_px = (cbox_max_y + 63) >> 6;
-
-    const width = x_max_px - x_min_px;
-    const height = y_max_px - y_min_px;
+    const y_max_px = fit.y_max_px;
+    const width = fit.width;
+    const height = fit.height;
     if (width <= 0 or height <= 0) {
         return .{ .width = 0, .rows = 0, .left = x_min_px, .top = y_max_px, .pixels_row_major = try alloc.alloc(u8, 0) };
     }
@@ -523,7 +528,14 @@ fn rasterizeCffAffine(alloc: Allocator, outline: parsing.Table.cff.Outline, matr
     return .{ .width = @intCast(width), .rows = @intCast(height), .left = x_min_px, .top = y_max_px, .pixels_row_major = pixels };
 }
 
-fn transformToScaledPoint(m: Affine, x: i32, y: i32) IPoint {
+/// ponytail: clamping moves out-of-window vertices, so geometry past
+/// `max_extent_px` draws wrong; a real fix clips edges to the window.
+fn transformToScaledPoint(m: Affine, x: i32, y: i32, max_extent_px: f64) IPoint {
     const t = m.apply(@floatFromInt(x), @floatFromInt(y));
-    return .{ .x = @intFromFloat(@round(t.x * 64.0)), .y = @intFromFloat(@round(t.y * 64.0)) };
+    return .{ .x = clampedF26Dot6(t.x, max_extent_px), .y = clampedF26Dot6(t.y, max_extent_px) };
+}
+
+fn clampedF26Dot6(value: f64, max_extent_px: f64) i32 {
+    if (std.math.isNan(value)) return 0;
+    return @intFromFloat(@round(std.math.clamp(value, -max_extent_px, max_extent_px) * 64.0));
 }

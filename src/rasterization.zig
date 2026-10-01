@@ -29,6 +29,8 @@ pub const cff_hint = @import("rasterization/cff_hints.zig");
 pub const ftMulFix = common.ftMulFix;
 pub const ftDivFix = common.ftDivFix;
 pub const emboldenStrength = common.emboldenStrength;
+pub const roundedPpem = common.roundedPpem;
+pub const ppem26Dot6 = common.ppem26Dot6;
 pub const emboldenUnits = common.emboldenUnits;
 
 pub const CoverageContrast = mask_gamma.CoverageContrast;
@@ -88,7 +90,7 @@ pub fn rasterizeCffOutline(
     coverage_lut: ?*const [256]u8,
 ) RasterizeError!Bitmap8bit {
     if (outline.segments.len == 0) return .empty;
-    const scale = common.ftDivFix(@as(i32, @intFromFloat(@round(ppem))) * 64, units_per_em);
+    const scale = ppemScale(units_per_em, ppem);
 
     var cbox_min_x: i32 = std.math.maxInt(i32);
     var cbox_min_y: i32 = std.math.maxInt(i32);
@@ -180,8 +182,9 @@ pub fn rasterizeCffOutlineHintedWithContext(
     const charstring_data = try ctx.charstringAndSubrs(glyph_id);
     const private_hints = try ctx.privateHints(glyph_id);
 
-    const cf2_ppem = cff_hint.intToFixed(@intFromFloat(@round(ppem)));
-    const scale = cff_hint.divFix(cf2_ppem, cff_hint.intToFixed(@as(i32, units_per_em)));
+    // cf2 darkens by the integer y_ppem but scales by the 26.6 size.
+    const cf2_ppem = cff_hint.intToFixed(roundedPpem(ppem));
+    const scale = cff_hint.divFix(ppem26Dot6(ppem) << 10, cff_hint.intToFixed(@as(i32, units_per_em)));
 
     const result = try cff_hint.interp.render(alloc, charstring_data, private_hints, units_per_em, .{
         .scale_x = scale,
@@ -224,7 +227,7 @@ pub fn rasterizeTrueTypeGlyfOutline(
     const empty: Bitmap8bit = .empty;
     if (outline.points.len == 0 or outline.end_points_of_contours.len == 0) return empty;
 
-    const scale = common.ftDivFix(@as(i32, @intFromFloat(@round(ppem))) * 64, units_per_em);
+    const scale = ppemScale(units_per_em, ppem);
 
     const scaled_points = try alloc.alloc(ScaledPoint, outline.points.len);
     defer alloc.free(scaled_points);
@@ -240,12 +243,19 @@ pub fn rasterizeTrueTypeGlyfOutline(
 
 pub const HintError = RasterizeError || hinting.Error || parsing.Font.ParseError;
 
+/// FreeType's `x_scale`: font units to 26.6 pixels at a fractional ppem.
 pub fn ppemScale(units_per_em: u16, ppem: f32) i32 {
-    return common.ftDivFix(@as(i32, @intFromFloat(@round(ppem))) * 64, units_per_em);
+    return common.ftDivFix(ppem26Dot6(ppem), units_per_em);
 }
 
-pub fn scaleCvtFwordTableToF26Dot6Pixels(alloc: Allocator, cvt_data: []const u8, units_per_em: u16, ppem: f32) Allocator.Error![]i32 {
-    const scale = ppemScale(units_per_em, ppem);
+/// `tt_size_reset`'s hinting scale: whole-pixel ppem when `head.flags`
+/// bit 3 asks for it, as the TrueType spec mandates, else `ppemScale`.
+pub fn hintedPpemScale(head_flags: u16, units_per_em: u16, ppem: f32) i32 {
+    if (head_flags & 8 != 0) return common.ftDivFix(@as(i32, roundedPpem(ppem)) * 64, units_per_em);
+    return ppemScale(units_per_em, ppem);
+}
+
+pub fn scaleCvtFwordTableToF26Dot6Pixels(alloc: Allocator, cvt_data: []const u8, scale: i32) Allocator.Error![]i32 {
     const count = parsing.Table.cvt.count(cvt_data);
     const out = try alloc.alloc(i32, count);
     for (out, 0..) |*v, i| v.* = common.ftMulFix(parsing.Table.cvt.entry(cvt_data, @intCast(i)), scale);
@@ -406,10 +416,11 @@ fn hintGlyphComponentRek(
         .composite => |composite| {
             const point_base = hinted.points.items.len;
             const contour_base = hinted.contours.items.len;
+            var composite_phantoms = phantoms;
 
             for (composite.components) |c| {
                 const child_base = hinted.points.items.len;
-                _ = try hintGlyphComponentRek(
+                const child_phantoms = try hintGlyphComponentRek(
                     scratch_allocator,
                     interp,
                     twilight,
@@ -426,40 +437,49 @@ fn hintGlyphComponentRek(
                     phase,
                     depth + 1,
                 );
+                if (c.use_my_metrics) composite_phantoms = child_phantoms;
+                if (hinted.points.items.len == child_base) continue;
 
-                const xx: i32 = @intFromFloat(@round(c.xx * 65536.0));
-                const xy: i32 = @intFromFloat(@round(c.xy * 65536.0));
-                const yx: i32 = @intFromFloat(@round(c.yx * 65536.0));
-                const yy: i32 = @intFromFloat(@round(c.yy * 65536.0));
+                // `TT_Process_Composite_Component`: transform, then offset.
+                if (c.has_scale) {
+                    const xx: i32 = @intFromFloat(@round(c.xx * 65536.0));
+                    const xy: i32 = @intFromFloat(@round(c.xy * 65536.0));
+                    const yx: i32 = @intFromFloat(@round(c.yx * 65536.0));
+                    const yy: i32 = @intFromFloat(@round(c.yy * 65536.0));
+                    for (hinted.points.items[child_base..]) |*p| {
+                        p.* = .{
+                            .x = common.ftMulFix(p.x, xx) + common.ftMulFix(p.y, xy),
+                            .y = common.ftMulFix(p.x, yx) + common.ftMulFix(p.y, yy),
+                        };
+                    }
+                }
 
-                // NOTE: point-matching composite args (ARGS_ARE_XY_VALUES unset) are rare/deprecated; treated as a zero offset = `decodeCompositeGlyph`'s existing simplification.
                 var ox: i32 = 0;
                 var oy: i32 = 0;
                 if (c.args_are_xy) {
-                    ox = common.ftMulFix(@intFromFloat(c.arg1), scale);
-                    oy = common.ftMulFix(@intFromFloat(c.arg2), scale);
+                    const x, const y = parsing.Table.glyf.componentXyOffset(c, c.arg1, c.arg2);
+                    ox = common.ftMulFix(@intFromFloat(@round(x)), scale);
+                    oy = common.ftMulFix(@intFromFloat(@round(y)), scale);
                     if (c.round_xy_to_grid) {
                         ox = common.ftPixRound(ox);
                         oy = common.ftPixRound(oy);
                     }
+                } else {
+                    const anchor = c.pointIndices();
+                    const k = point_base + anchor[0];
+                    const l = child_base + anchor[1];
+                    if (k >= child_base or l >= hinted.points.items.len) return error.InvalidTableFormat;
+                    ox = hinted.points.items[k].x - hinted.points.items[l].x;
+                    oy = hinted.points.items[k].y - hinted.points.items[l].y;
                 }
-
-                for (hinted.points.items[child_base..]) |*p| {
-                    var nx = p.x;
-                    var ny = p.y;
-                    if (c.has_scale) {
-                        nx = common.ftMulFix(p.x, xx) + common.ftMulFix(p.y, xy);
-                        ny = common.ftMulFix(p.x, yx) + common.ftMulFix(p.y, yy);
-                    }
-                    p.* = .{ .x = nx + ox, .y = ny + oy };
-                }
+                for (hinted.points.items[child_base..]) |*p| p.* = .{ .x = p.x + ox, .y = p.y + oy };
             }
 
             const n_real = hinted.points.items.len - point_base;
-            if (composite.instructions.len == 0 or n_real == 0) return phantoms;
+            if (composite.instructions.len == 0 or n_real == 0) return composite_phantoms;
 
             const n_total = n_real + 4;
-            try hinted.points.appendSlice(scratch_allocator, &phantoms);
+            try hinted.points.appendSlice(scratch_allocator, &composite_phantoms);
             const cur = hinted.points.items[point_base..];
 
             // `TT_Hint_Glyph`'s undocumented composite special-case:
@@ -524,16 +544,12 @@ pub fn rasterizeGlyfHinted(
     vmtx_data: []const u8,
     number_of_v_metrics: u16,
     glyph_id: u16,
-    units_per_em: u16,
-    ppem: f32,
     phase: SubpixelOffset,
     embolden: i32,
     want_pixels: bool,
     coverage_lut: ?*const [256]u8,
 ) HintError!Bitmap8bit {
-    const scale = ppemScale(units_per_em, ppem);
-    interp.cur_ppem = @intFromFloat(@round(ppem));
-    interp.scale = scale;
+    const scale = interp.scale;
 
     var hinted: HintedOutline = .{};
     defer hinted.deinit(alloc);
@@ -577,7 +593,7 @@ pub const VerticalOrigin = struct {
 };
 
 pub fn verticalOrigin(bitmap: Bitmap8bit, vertical_metric: parsing.Table.vmtx.Metric, units_per_em: u16, ppem: f32) VerticalOrigin {
-    const scale = common.ftDivFix(@as(i32, @intFromFloat(@round(ppem))) * 64, units_per_em);
+    const scale = ppemScale(units_per_em, ppem);
     return .{
         .origin_y = bitmap.top + (common.ftMulFix(vertical_metric.top_side_bearing, scale) >> 6),
         .advance_height = common.ftMulFix(vertical_metric.advance_height, scale) >> 6,
@@ -662,11 +678,16 @@ pub fn rasterizeSbix(
         const scale: f32 = @as(f32, @floatFromInt(ppem)) / @as(f32, @floatFromInt(strike.ppem));
         const new_width: u32 = @intFromFloat(@round(@as(f32, @floatFromInt(decoded.image.width)) * scale));
         const new_height: u32 = @intFromFloat(@round(@as(f32, @floatFromInt(decoded.image.height)) * scale));
+        // A tiny strike ppem makes the upscale font-controlled and unbounded.
+        if (new_width > parsing.png.max_dimension or new_height > parsing.png.max_dimension) {
+            decoded.image.deinit(alloc);
+            return null;
+        }
         const resized = try resizeImageBilinear(alloc, decoded.image, new_width, new_height);
         decoded.image.deinit(alloc);
         decoded.image = resized;
-        decoded.origin_offset_x = @intFromFloat(@round(@as(f32, @floatFromInt(decoded.origin_offset_x)) * scale));
-        decoded.origin_offset_y = @intFromFloat(@round(@as(f32, @floatFromInt(decoded.origin_offset_y)) * scale));
+        decoded.origin_offset_x = @intFromFloat(std.math.clamp(@round(@as(f32, @floatFromInt(decoded.origin_offset_x)) * scale), std.math.minInt(i16), std.math.maxInt(i16)));
+        decoded.origin_offset_y = @intFromFloat(std.math.clamp(@round(@as(f32, @floatFromInt(decoded.origin_offset_y)) * scale), std.math.minInt(i16), std.math.maxInt(i16)));
     }
 
     var left: i32 = decoded.origin_offset_x;
@@ -676,7 +697,7 @@ pub fn rasterizeSbix(
         const header = try parsing.Table.glyf.headerBounds(fo.glyf_data, fo.loca_data, fo.index_to_loc_format, glyph_id);
         if (header) |h| {
             if (h.number_of_contours > 0) {
-                const scale = common.ftDivFix(@as(i32, @intFromFloat(@round(@as(f32, @floatFromInt(ppem))))) * 64, fo.units_per_em);
+                const scale = common.ftDivFix(@as(i32, ppem) * 64, fo.units_per_em);
                 const lsb = parsing.Table.hmtx.metricForGlyph(fo.hmtx_data, glyph_id, fo.number_of_h_metrics).left_side_bearing;
                 left += common.ftMulFix(lsb, scale) >> 6;
                 top += common.ftMulFix(h.y_min, scale) >> 6;
@@ -719,8 +740,18 @@ pub fn rasterizeCbdt(
 }
 
 pub const OutlineSource = union(enum) {
-    glyf: struct { glyf_data: []const u8, loca_data: []const u8, index_to_loc_format: i16 },
+    glyf: struct { glyf_data: []const u8, loca_data: []const u8, index_to_loc_format: i16, variation: ?GlyfVariation = null },
     cff: struct { cff_data: []const u8 },
+    cff2: struct { cff2_data: []const u8, normalized_coords: []const f32 = &.{} },
+
+    /// `glyf.outlineVaried`'s inputs, for a non-default instance.
+    pub const GlyfVariation = struct {
+        hmtx_data: []const u8,
+        number_of_h_metrics: u16,
+        gvar_header: parsing.Table.gvar.Header,
+        gvar_data: []const u8,
+        normalized_coords: []const f32,
+    };
 };
 
 pub const RasterizeColrError = parsing.Font.ParseError || RasterizeError || error{ColrPaintNestingTooDeep};
@@ -798,6 +829,8 @@ pub const RasterizeColrOptions = struct {
     palette_index: u16 = 0,
     foreground_color: Rgba = .{ .r = 0, .g = 0, .b = 0, .a = 255 },
     coverage_contrast: CoverageContrast = .{},
+    /// For the Var* paint formats; the outlines vary through `source`.
+    normalized_coords: []const f32 = &.{},
 };
 
 /// Returns `null` if `glyph_id` isn't a color glyph in this `COLR` table.
@@ -825,7 +858,11 @@ pub fn rasterizeColr(
         .palette_index = options.palette_index,
         .foreground_color = options.foreground_color,
         .source = source,
+        .normalized_coords = options.normalized_coords,
         .coverage_contrast = coverage_contrast,
+        // Generous for real layers (background rects, ClipList is not
+        // applied), small enough that per-layer canvases stay bounded.
+        .max_extent_px = @min(1 << 14, 8 * @as(f64, ppem) + 64),
     };
     defer walker.deinit();
 
@@ -838,7 +875,7 @@ pub fn rasterizeColr(
         var i: u16 = 0;
         while (i < base.num_layers) : (i += 1) {
             const layer = try parsing.Table.COLR.layerV0At(colr_data, base.first_layer_index, i);
-            const resolved = try walker.resolvedColor(layer.palette_index, 16384);
+            const resolved = try walker.resolvedColor(layer.palette_index, 1);
             try walker.drawGlyph(layer.glyph_id, root_matrix, .{ .solid = .{ .color = resolved.color, .alpha = resolved.alpha } });
         }
     } else {

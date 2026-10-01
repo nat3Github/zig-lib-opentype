@@ -299,10 +299,10 @@ pub const Renderer = struct {
                 };
             }
 
-            interp.cur_ppem = @intFromFloat(@round(ppem));
-            interp.scale = rasterization.ppemScale(self.head.units_per_em, ppem);
+            interp.cur_ppem = rasterization.roundedPpem(ppem);
+            interp.scale = rasterization.hintedPpemScale(self.head.flags, self.head.units_per_em, ppem);
             const cvt_data = self.font.tableData(.{ 'c', 'v', 't', ' ' }) orelse &.{};
-            const scaled_cvt = try rasterization.scaleCvtFwordTableToF26Dot6Pixels(scratch_allocator, cvt_data, self.head.units_per_em, ppem);
+            const scaled_cvt = try rasterization.scaleCvtFwordTableToF26Dot6Pixels(scratch_allocator, cvt_data, interp.scale);
             defer scratch_allocator.free(scaled_cvt);
             try interp.setCvt(scaled_cvt);
             try interp.runCvtProgram(self.font.tableData(.{ 'p', 'r', 'e', 'p' }) orelse &.{});
@@ -326,8 +326,14 @@ pub const Renderer = struct {
     /// their own text metrics stay pixel-consistent with what actually
     /// gets rasterized.
     pub fn unitsToPixels(self: *const Renderer, font_units: i32) f32 {
-        const scale = rasterization.ftDivFix(@as(i32, @intFromFloat(@round(self.ppem))) * 64, self.head.units_per_em);
-        return @as(f32, @floatFromInt(rasterization.ftMulFix(font_units, scale))) / 64.0;
+        return @as(f32, @floatFromInt(rasterization.ftMulFix(font_units, self.pixelScale()))) / 64.0;
+    }
+
+    /// Font units to 26.6 pixels: FreeType's hinted metrics when hinting
+    /// glyf, else its fractional unhinted `x_scale`.
+    fn pixelScale(self: *const Renderer) i32 {
+        if (self.glyf_interp) |interp| return interp.scale;
+        return rasterization.ppemScale(self.head.units_per_em, self.ppem);
     }
 
     /// `state_allocator` must be the same allocator passed to `init`.
@@ -351,10 +357,20 @@ pub const Renderer = struct {
                 .glyf_data = glyf_table,
                 .loca_data = loca_table,
                 .index_to_loc_format = self.head.index_to_loc_format,
+                .variation = if (self.vary) .{
+                    .hmtx_data = self.hmtx_data,
+                    .number_of_h_metrics = self.number_of_h_metrics,
+                    .gvar_header = self.gvar_header.?,
+                    .gvar_data = self.gvar_data,
+                    .normalized_coords = self.normalized,
+                } else null,
             } };
         }
         if (self.cff_data) |cff_table| {
             return .{ .cff = .{ .cff_data = cff_table } };
+        }
+        if (self.cff2_data) |cff2_table| {
+            return .{ .cff2 = .{ .cff2_data = cff2_table, .normalized_coords = self.normalized } };
         }
         return null;
     }
@@ -386,8 +402,6 @@ pub const Renderer = struct {
                     self.vmtx_data,
                     self.number_of_v_metrics,
                     glyph_id,
-                    units_per_em,
-                    self.ppem,
                     phase,
                     self.embolden,
                     want_pixels,
@@ -423,7 +437,7 @@ pub const Renderer = struct {
             defer scratch_allocator.free(outline.segments);
             return rasterization.rasterizeCffOutline(scratch_allocator, output_allocator, outline, units_per_em, self.ppem, phase, self.embolden, want_pixels, self.coverage_lut);
         } else if (self.cff2_data) |cff2_table| {
-            const outline = try parsing.Table.cff2.outline(scratch_allocator, cff2_table, glyph_id);
+            const outline = try parsing.Table.cff2.outline(scratch_allocator, cff2_table, glyph_id, self.normalized);
             defer scratch_allocator.free(outline.segments);
             return rasterization.rasterizeCffOutline(scratch_allocator, output_allocator, outline, units_per_em, self.ppem, phase, self.embolden, want_pixels, self.coverage_lut);
         } else {
@@ -456,7 +470,7 @@ pub const Renderer = struct {
         // is really a caller bug elsewhere.
         if (glyph_id >= self.num_glyphs) return .{ .bitmap = .empty, .is_color = false };
 
-        const ppem_u16: u16 = @intFromFloat(@round(self.ppem));
+        const ppem_u16 = rasterization.roundedPpem(self.ppem);
 
         if (self.colr_data) |colr_table| {
             if (self.cpal_data) |cpal_table| {
@@ -470,7 +484,7 @@ pub const Renderer = struct {
                         self.head.units_per_em,
                         self.ppem,
                         glyph_id,
-                        .{},
+                        .{ .normalized_coords = if (anyNonDefault(self.normalized)) self.normalized else &.{} },
                     )) |bitmap| return .{ .bitmap = bitmap, .is_color = true };
                 }
             }
@@ -556,7 +570,7 @@ pub const Renderer = struct {
         var built: usize = 0;
         errdefer for (glyphs[0..built]) |g| g.deinit(output_allocator);
 
-        const scale = rasterization.ftDivFix(@as(i32, @intFromFloat(@round(self.ppem))) * 64, self.head.units_per_em);
+        const scale = self.pixelScale();
         var pen_x: i32 = 0;
         var pen_y: i32 = 0;
 

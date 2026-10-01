@@ -43,11 +43,9 @@ pub const Image = struct {
     }
 };
 
-// NOTE: caps decoded image dimensions well above any real color-glyph
-// strike (largest sbix strikes are a few hundred px) so a crafted IHDR
-// can't drive an unbounded allocation; raise if a legitimate strike needs
-// more.
-const max_dimension = 8192;
+// Real color-glyph strikes are at most a few hundred px; 2048 keeps a
+// crafted IHDR to 16 MiB of RGBA per glyph.
+pub const max_dimension = 2048;
 
 const png_signature = [8]u8{ 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n' };
 

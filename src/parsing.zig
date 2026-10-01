@@ -88,11 +88,38 @@ pub const Font = struct {
         return null;
     }
 
+    pub const Extents = struct { ascender: i32, descender: i32, line_gap: i32 };
+
+    /// hb's `get_h_extents_with_fallback` over `hb_ot_get_font_h_extents`,
+    /// font units: OS/2 typo metrics when USE_TYPO_METRICS is set, else
+    /// hhea; ascender positive, descender negative. MVAR is not applied.
+    pub fn horizontalExtents(self: Font, units_per_em: u16) Extents {
+        const os2 = if (self.tableData(.{ 'O', 'S', '/', '2' })) |d| Table.OS2.parse(d) else Table.OS2{};
+        if (os2.hasData() and os2.useTypoMetrics()) return .{
+            .ascender = @intCast(@abs(@as(i32, os2.typo_ascender))),
+            .descender = -@as(i32, @intCast(@abs(@as(i32, os2.typo_descender)))),
+            .line_gap = os2.typo_line_gap,
+        };
+        const hhea_data = self.tableData(.{ 'h', 'h', 'e', 'a' }) orelse &.{};
+        if (hhea_data.len >= 36 and std.mem.readInt(u16, hhea_data[0..2], .big) != 0) {
+            const h = Table.hhea.parse(hhea_data) catch unreachable;
+            return .{
+                .ascender = @intCast(@abs(@as(i32, h.ascender))),
+                .descender = -@as(i32, @intCast(@abs(@as(i32, h.descender)))),
+                .line_gap = h.line_gap,
+            };
+        }
+        const ascender: i32 = @intFromFloat(@as(f32, @floatFromInt(units_per_em)) * 0.8);
+        return .{ .ascender = ascender, .descender = ascender - units_per_em, .line_gap = 0 };
+    }
+
     /// Bounds the assembled sfnt by something other than the directory's own
     /// length fields.
     pub const max_face_subset_size: u64 = 1 << 28;
     /// Same, for one `sbix` strike (Apple Color Emoji's largest is 74MiB).
     pub const max_sbix_strike_size: u64 = 1 << 27;
+    /// Each strike costs a pread; real fonts carry about ten.
+    pub const max_sbix_strikes = 64;
 
     pub const FaceSubsetOptions = struct {
         /// Leave the `sbix` table out of the assembled sfnt. Colour-bitmap
@@ -237,7 +264,7 @@ pub const Font = struct {
         var header: [8]u8 = undefined;
         const header_read = try file.readPositionalAll(io, &header, record.offset);
         if (header_read != header.len) return error.UnexpectedEndOfData;
-        const num_strikes = std.mem.readInt(u32, header[4..8], .big);
+        const num_strikes = @min(std.mem.readInt(u32, header[4..8], .big), max_sbix_strikes);
         if (num_strikes == 0) return null;
         if (8 + @as(u64, num_strikes) * 4 > record.length) return error.InvalidTableFormat;
 
@@ -302,7 +329,7 @@ pub const Collection = struct {
 
     pub fn parse(alloc: Allocator, bytes: []const u8) (Font.ParseError || error{OutOfMemory})!Collection {
         if (bytes.len < 16 or !std.mem.eql(u8, bytes[0..4], "ttcf")) return error.InvalidCollection;
-        const num_fonts = std.mem.readInt(u32, bytes[8..][0..4], .big);
+        const num_fonts = @min(std.mem.readInt(u32, bytes[8..][0..4], .big), max_faces);
         if (12 + @as(u64, num_fonts) * 4 > bytes.len) return error.InvalidCollection;
 
         const fonts = try alloc.alloc(Font, num_fonts);
@@ -321,6 +348,17 @@ pub const Collection = struct {
 
     pub const max_faces = 256;
     pub const max_header_size = 12 + max_faces * 4;
+
+    /// Parses only face `index`; `parse` builds every face's table directory.
+    pub fn parseFace(alloc: Allocator, bytes: []const u8, index: u32) (Font.ParseError || error{OutOfMemory})!Font {
+        var offsets_buf: [max_faces]u32 = undefined;
+        const offsets = faceOffsets(bytes[0..@min(bytes.len, max_header_size)], &offsets_buf) orelse return error.InvalidCollection;
+        if (index >= offsets.len or offsets[index] >= bytes.len) return error.InvalidCollection;
+        return parseSfntAt(alloc, bytes, offsets[index]) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.InvalidCollection,
+        };
+    }
 
     /// Face directory offsets from a standalone prefix of a `ttcf` header
     /// (at most `max_header_size` bytes); faces past `max_faces` are ignored.
@@ -515,12 +553,14 @@ fn parseWoff2(alloc: Allocator, bytes: []const u8) (Font.ParseError || error{Out
 
 pub const Table = struct {
     pub const head = struct {
+        flags: u16 = 0,
         units_per_em: u16,
         index_to_loc_format: i16,
 
         pub fn parse(data: []const u8) Font.ParseError!head {
             if (data.len < 54) return error.InvalidTableFormat;
             return .{
+                .flags = std.mem.readInt(u16, data[16..][0..2], .big),
                 .units_per_em = std.mem.readInt(u16, data[18..][0..2], .big),
                 .index_to_loc_format = std.mem.readInt(i16, data[50..][0..2], .big),
             };
@@ -528,11 +568,230 @@ pub const Table = struct {
     };
 
     pub const hhea = struct {
+        ascender: i16 = 0,
+        descender: i16 = 0,
+        line_gap: i16 = 0,
         number_of_h_metrics: u16,
 
         pub fn parse(data: []const u8) Font.ParseError!hhea {
             if (data.len < 36) return error.InvalidTableFormat;
-            return .{ .number_of_h_metrics = std.mem.readInt(u16, data[34..][0..2], .big) };
+            return .{
+                .ascender = std.mem.readInt(i16, data[4..][0..2], .big),
+                .descender = std.mem.readInt(i16, data[6..][0..2], .big),
+                .line_gap = std.mem.readInt(i16, data[8..][0..2], .big),
+                .number_of_h_metrics = std.mem.readInt(u16, data[34..][0..2], .big),
+            };
+        }
+    };
+
+    /// The OS/2 fields hb-ot-metrics reads. Fields a short (early-version)
+    /// table lacks read as 0, which hb also treats as absent.
+    pub const OS2 = struct {
+        weight_class: u16 = 0,
+        width_class: u16 = 0,
+        strikeout_size: i16 = 0,
+        strikeout_position: i16 = 0,
+        fs_selection: u16 = 0,
+        first_char_index: u16 = 0,
+        last_char_index: u16 = 0,
+        typo_ascender: i16 = 0,
+        typo_descender: i16 = 0,
+        typo_line_gap: i16 = 0,
+        win_ascent: u16 = 0,
+        win_descent: u16 = 0,
+        x_height: i16 = 0,
+        cap_height: i16 = 0,
+
+        pub fn parse(data: []const u8) OS2 {
+            return .{
+                .weight_class = readOr(u16, data, 4),
+                .width_class = readOr(u16, data, 6),
+                .strikeout_size = readOr(i16, data, 26),
+                .strikeout_position = readOr(i16, data, 28),
+                .fs_selection = readOr(u16, data, 62),
+                .first_char_index = readOr(u16, data, 64),
+                .last_char_index = readOr(u16, data, 66),
+                .typo_ascender = readOr(i16, data, 68),
+                .typo_descender = readOr(i16, data, 70),
+                .typo_line_gap = readOr(i16, data, 72),
+                .win_ascent = readOr(u16, data, 74),
+                .win_descent = readOr(u16, data, 76),
+                .x_height = readOr(i16, data, 86),
+                .cap_height = readOr(i16, data, 88),
+            };
+        }
+
+        /// hb's `OS2::has_data`.
+        pub fn hasData(self: OS2) bool {
+            return self.weight_class != 0 or self.width_class != 0 or self.first_char_index != 0 or self.last_char_index != 0;
+        }
+
+        pub fn useTypoMetrics(self: OS2) bool {
+            return self.fs_selection & (1 << 7) != 0;
+        }
+
+        fn readOr(comptime T: type, data: []const u8, offset: usize) T {
+            if (offset + 2 > data.len) return 0;
+            return std.mem.readInt(T, data[offset..][0..2], .big);
+        }
+    };
+
+    pub const post = struct {
+        underline_position: i16,
+        underline_thickness: i16,
+
+        pub fn parse(data: []const u8) Font.ParseError!post {
+            if (data.len < 12) return error.InvalidTableFormat;
+            return .{
+                .underline_position = std.mem.readInt(i16, data[8..][0..2], .big),
+                .underline_thickness = std.mem.readInt(i16, data[10..][0..2], .big),
+            };
+        }
+    };
+
+    /// Legacy `kern`, OpenType (version 0) and Apple (version 1) headers.
+    /// Formats 0, 2 and 3 from hb-ot-kern-table.hh; the format 1 state
+    /// machine is not ported.
+    pub const kern = struct {
+        pub const Subtable = struct {
+            horizontal: bool,
+            cross_stream: bool,
+            variation: bool,
+            format: u8,
+            /// The whole subtable, header included: format 2 offsets count
+            /// from its start.
+            data: []const u8,
+            header_len: usize,
+
+            pub fn value(self: Subtable, left: u16, right: u16) i16 {
+                const body = self.data[self.header_len..];
+                return switch (self.format) {
+                    0 => format0Value(body, left, right),
+                    2 => self.format2Value(left, right),
+                    3 => format3Value(body, left, right),
+                    else => 0,
+                };
+            }
+
+            /// Class tables hold pre-scaled byte offsets; their sum is the
+            /// value's offset from the subtable start.
+            fn format2Value(self: Subtable, left: u16, right: u16) i16 {
+                const body = self.data[self.header_len..];
+                if (body.len < 8) return 0;
+                const left_class = classTableValue(self.data, std.mem.readInt(u16, body[2..4], .big), left) orelse return 0;
+                const right_class = classTableValue(self.data, std.mem.readInt(u16, body[4..6], .big), right) orelse return 0;
+                const array_offset = std.mem.readInt(u16, body[6..8], .big);
+                const offset = @as(usize, left_class) + right_class;
+                if (offset < array_offset) return 0;
+                const position = array_offset + (offset - array_offset) / 2 * 2;
+                if (position + 2 > self.data.len) return 0;
+                return std.mem.readInt(i16, self.data[position..][0..2], .big);
+            }
+
+            fn classTableValue(data: []const u8, offset: u16, glyph: u16) ?u16 {
+                if (@as(usize, offset) + 4 > data.len) return null;
+                const first_glyph = std.mem.readInt(u16, data[offset..][0..2], .big);
+                const count = std.mem.readInt(u16, data[offset + 2 ..][0..2], .big);
+                if (glyph < first_glyph or glyph - first_glyph >= count) return null;
+                const position = @as(usize, offset) + 4 + @as(usize, glyph - first_glyph) * 2;
+                if (position + 2 > data.len) return null;
+                return std.mem.readInt(u16, data[position..][0..2], .big);
+            }
+
+            fn format3Value(body: []const u8, left: u16, right: u16) i16 {
+                if (body.len < 6) return 0;
+                const glyph_count = std.mem.readInt(u16, body[0..2], .big);
+                const value_count = body[2];
+                const left_class_count = body[3];
+                const right_class_count = body[4];
+                const values_start: usize = 6;
+                const left_classes = values_start + @as(usize, value_count) * 2;
+                const right_classes = left_classes + glyph_count;
+                const indices = right_classes + glyph_count;
+                if (indices + @as(usize, left_class_count) * right_class_count > body.len) return 0;
+                if (left >= glyph_count or right >= glyph_count) return 0;
+                const left_class = body[left_classes + left];
+                const right_class = body[right_classes + right];
+                if (left_class >= left_class_count or right_class >= right_class_count) return 0;
+                const index = body[indices + @as(usize, left_class) * right_class_count + right_class];
+                if (index >= value_count) return 0;
+                return std.mem.readInt(i16, body[values_start + @as(usize, index) * 2 ..][0..2], .big);
+            }
+        };
+
+        pub const Iterator = struct {
+            data: []const u8,
+            pos: usize,
+            remaining: u32,
+            apple: bool,
+
+            pub fn next(self: *Iterator) ?Subtable {
+                if (self.remaining == 0) return null;
+                self.remaining -= 1;
+                const header_len: usize = if (self.apple) 8 else 6;
+                if (self.pos + header_len > self.data.len) return null;
+                const h = self.data[self.pos..];
+                const length: usize = if (self.apple) std.mem.readInt(u32, h[0..4], .big) else std.mem.readInt(u16, h[2..4], .big);
+                const coverage = if (self.apple) h[4] else h[5];
+                const format = if (self.apple) h[5] else h[4];
+                // hb: the last subtable runs to the end of the table, since
+                // a 16-bit length overflows on big real fonts.
+                const end = if (self.remaining == 0 or length < header_len) self.data.len else @min(self.data.len, self.pos + length);
+                const sub: Subtable = if (self.apple) .{
+                    .horizontal = coverage & 0x80 == 0,
+                    .cross_stream = coverage & 0x40 != 0,
+                    .variation = coverage & 0x20 != 0,
+                    .format = format,
+                    .data = self.data[self.pos..end],
+                    .header_len = header_len,
+                } else .{
+                    .horizontal = coverage & 0x01 != 0,
+                    .cross_stream = coverage & 0x04 != 0,
+                    .variation = false,
+                    .format = format,
+                    .data = self.data[self.pos..end],
+                    .header_len = header_len,
+                };
+                if (end == self.data.len) self.remaining = 0;
+                self.pos = end;
+                return sub;
+            }
+        };
+
+        /// hb's `kern::has_data`: a nonzero first 32 bits.
+        pub fn iterate(data: []const u8) ?Iterator {
+            if (data.len < 4) return null;
+            const major = std.mem.readInt(u16, data[0..2], .big);
+            if (major == 1) {
+                if (data.len < 8) return null;
+                return .{ .data = data, .pos = 8, .remaining = std.mem.readInt(u32, data[4..8], .big), .apple = true };
+            }
+            if (major != 0) return null;
+            const count = std.mem.readInt(u16, data[2..4], .big);
+            if (count == 0) return null;
+            return .{ .data = data, .pos = 4, .remaining = count, .apple = false };
+        }
+
+        /// Format 0's binary search over (left, right) pairs.
+        pub fn format0Value(body: []const u8, left: u16, right: u16) i16 {
+            if (body.len < 8) return 0;
+            const n_pairs = @min(std.mem.readInt(u16, body[0..2], .big), (body.len - 8) / 6);
+            const key = (@as(u32, left) << 16) | right;
+            var lo: usize = 0;
+            var hi: usize = n_pairs;
+            while (lo < hi) {
+                const mid = lo + (hi - lo) / 2;
+                const pair = body[8 + mid * 6 ..][0..6];
+                const mid_key = std.mem.readInt(u32, pair[0..4], .big);
+                if (mid_key < key) {
+                    lo = mid + 1;
+                } else if (mid_key > key) {
+                    hi = mid;
+                } else {
+                    return std.mem.readInt(i16, pair[4..6], .big);
+                }
+            }
+            return 0;
         }
     };
 
@@ -899,6 +1158,29 @@ pub const Table = struct {
         /// Ranges are sorted ascending and non-overlapping. Caller frees
         /// with `alloc`.
         pub fn coverageRanges(data: []const u8, alloc: Allocator) Allocator.Error![]Range {
+            const ranges = try coverageRangesUnsorted(data, alloc);
+            // Spec-sorted in real fonts; a malformed one must not break the
+            // binary searches over these.
+            std.mem.sortUnstable(Range, ranges, {}, struct {
+                fn lessThan(_: void, a: Range, b: Range) bool {
+                    return a.start < b.start;
+                }
+            }.lessThan);
+            var len: usize = 0;
+            for (ranges) |r| {
+                if (len > 0 and r.start <= ranges[len - 1].end) {
+                    ranges[len - 1].end = @max(ranges[len - 1].end, r.end);
+                } else {
+                    ranges[len] = r;
+                    len += 1;
+                }
+            }
+            if (len == ranges.len) return ranges;
+            defer alloc.free(ranges);
+            return alloc.dupe(Range, ranges[0..len]);
+        }
+
+        fn coverageRangesUnsorted(data: []const u8, alloc: Allocator) Allocator.Error![]Range {
             const sel = selectSubtable(data) orelse return &.{};
             const sub = data[sel.offset..];
             return switch (sel.format) {
@@ -963,7 +1245,8 @@ pub const Table = struct {
                     const lo = uniq.items[k];
                     const hi = uniq.items[k + 1]; // exclusive
                     const probe: u21 = @intCast(lo);
-                    const winner: ?u8 = for (per_entry_ranges, 0..) |ranges, idx| {
+                    // entry_index is a u8, so entries past 256 can never win.
+                    const winner: ?u8 = for (per_entry_ranges[0..@min(per_entry_ranges.len, 256)], 0..) |ranges, idx| {
                         if (rangesContain(ranges, probe)) break @intCast(idx);
                     } else null;
 
@@ -1272,7 +1555,7 @@ pub const Table = struct {
 
         const MapEntry = struct { outer: u16, inner: u16 };
 
-        fn deltaSetIndexMapLookup(data: []const u8, offset: u32, glyph_id: u16) ?MapEntry {
+        fn deltaSetIndexMapLookup(data: []const u8, offset: u32, index_in: u32) ?MapEntry {
             if (@as(u64, offset) + 4 > data.len) return null;
             const format = data[offset];
             const entry_format = data[offset + 1];
@@ -1286,9 +1569,9 @@ pub const Table = struct {
                 std.mem.readInt(u16, data[offset + 2 ..][0..2], .big)
             else
                 std.mem.readInt(u32, data[offset + 2 ..][0..4], .big);
-            if (map_count == 0) return .{ .outer = 0, .inner = glyph_id };
+            if (map_count == 0) return .{ .outer = @truncate(index_in >> 16), .inner = @truncate(index_in) };
 
-            const index: u32 = if (glyph_id >= map_count) map_count - 1 else glyph_id;
+            const index: u32 = if (index_in >= map_count) map_count - 1 else index_in;
             const entry_pos = @as(u64, map_data_offset) + @as(u64, index) * width;
             if (entry_pos + width > data.len) return null;
 
@@ -1296,7 +1579,8 @@ pub const Table = struct {
             var i: usize = 0;
             while (i < width) : (i += 1) raw = (raw << 8) | data[@intCast(entry_pos + i)];
 
-            return .{ .outer = @intCast(raw >> inner_bit_count), .inner = @intCast(raw & ((@as(u32, 1) << inner_bit_count) - 1)) };
+            // A 4-byte entry with few inner bits leaves more than 16 outer bits.
+            return .{ .outer = @truncate(raw >> inner_bit_count), .inner = @intCast(raw & ((@as(u32, 1) << inner_bit_count) - 1)) };
         }
 
         /// hb's `hb_scalar_cache`: the region scalars depend only on the
@@ -1372,14 +1656,18 @@ pub const Table = struct {
             if (data_offset_pos + 4 > data.len) return 0;
             const item_data_base = offsetWithin(data, @as(u64, store) + std.mem.readInt(u32, data[@intCast(data_offset_pos)..][0..4], .big), 6) orelse return 0;
 
-            const short_count = std.mem.readInt(u16, data[item_data_base + 2 ..][0..2], .big);
+            // hb's VarData: the top bit of wordDeltaCount (LONG_WORDS) widens
+            // the word columns to 32 bits and the rest from 8 to 16.
+            const word_size_count = std.mem.readInt(u16, data[item_data_base + 2 ..][0..2], .big);
+            const long_words = word_size_count & 0x8000 != 0;
+            const short_count = word_size_count & 0x7FFF;
             const region_index_count = std.mem.readInt(u16, data[item_data_base + 4 ..][0..2], .big);
             // Spec requires wordDeltaCount <= regionIndexCount; a font that
             // violates it would underflow the row-stride math below.
             if (short_count > region_index_count) return 0;
 
             const region_index_base = item_data_base + 6;
-            const elem_len = (@as(usize, region_index_count) - short_count) + @as(usize, short_count) * 2;
+            const elem_len = (@as(usize, region_index_count) + short_count) * @as(usize, if (long_words) 2 else 1);
             const row_base = region_index_base + @as(usize, region_index_count) * 2;
             var delta_pos = row_base + @as(usize, inner) * elem_len;
             if (delta_pos + elem_len > data.len) return 0;
@@ -1396,15 +1684,13 @@ pub const Table = struct {
                 else
                     regionScalar(data, region_list_offset, axis_count, region_index, normalized_coords);
 
-                const val: i16 = if (idx >= short_count) blk: {
-                    const v: i8 = @bitCast(data[delta_pos]);
-                    delta_pos += 1;
-                    break :blk v;
-                } else blk: {
-                    const v = std.mem.readInt(i16, data[delta_pos..][0..2], .big);
-                    delta_pos += 2;
-                    break :blk v;
+                const width: usize = if (idx < short_count) (if (long_words) 4 else 2) else (if (long_words) 2 else 1);
+                const val: i32 = switch (width) {
+                    4 => std.mem.readInt(i32, data[delta_pos..][0..4], .big),
+                    2 => std.mem.readInt(i16, data[delta_pos..][0..2], .big),
+                    else => @as(i8, @bitCast(data[delta_pos])),
                 };
+                delta_pos += width;
                 delta += scalar * @as(f32, @floatFromInt(val));
             }
             return delta;
@@ -1597,81 +1883,20 @@ pub const Table = struct {
             defer ends_list.deinit(alloc);
 
             var more = true;
-            var last_flags: u16 = 0;
+            var last_has_instructions = false;
             while (more) {
-                const flags = try cursor.readU16();
-                const glyph_index = try cursor.readU16();
-                var arg1: f64 = 0;
-                var arg2: f64 = 0;
-                const args_are_words = flags & 0x0001 != 0;
-                const args_are_xy = flags & 0x0002 != 0;
-                if (args_are_words) {
-                    if (args_are_xy) {
-                        arg1 = @floatFromInt(try cursor.readI16());
-                        arg2 = @floatFromInt(try cursor.readI16());
-                    } else {
-                        _ = try cursor.readU16();
-                        _ = try cursor.readU16();
-                    }
-                } else {
-                    if (args_are_xy) {
-                        arg1 = @floatFromInt(try cursor.readI8());
-                        arg2 = @floatFromInt(try cursor.readI8());
-                    } else {
-                        _ = try cursor.readU8();
-                        _ = try cursor.readU8();
-                    }
-                }
+                const h = try readComponentHeader(cursor);
+                more = h.more;
+                last_has_instructions = h.we_have_instructions;
 
-                var xx: f64 = 1;
-                var xy: f64 = 0;
-                var yx: f64 = 0;
-                var yy: f64 = 1;
-                if (flags & 0x0008 != 0) {
-                    xx = f2dot14(try cursor.readI16());
-                    yy = xx;
-                } else if (flags & 0x0040 != 0) {
-                    xx = f2dot14(try cursor.readI16());
-                    yy = f2dot14(try cursor.readI16());
-                } else if (flags & 0x0080 != 0) {
-                    xx = f2dot14(try cursor.readI16());
-                    yx = f2dot14(try cursor.readI16());
-                    xy = f2dot14(try cursor.readI16());
-                    yy = f2dot14(try cursor.readI16());
-                }
-
-                // NOTE: point-matching composite args (ARGS_ARE_XY_VALUES
-                // unset) are rare/deprecated; treated as a zero offset
-                // rather than resolving the matched-point anchor.
-                const dx: f64 = if (args_are_xy) arg1 else 0;
-                const dy: f64 = if (args_are_xy) arg2 else 0;
-
-                const component = try outlineRecursive(alloc, glyf_data, loca_data, index_to_loc_format, glyph_index, depth + 1, loads);
+                const component = try outlineRecursive(alloc, glyf_data, loca_data, index_to_loc_format, h.glyph_index, depth + 1, loads);
                 defer alloc.free(component.points);
                 defer alloc.free(component.end_points_of_contours);
-
-                if (points_list.items.len + component.points.len > std.math.maxInt(u16))
-                    return error.InvalidTableFormat;
-                const base_point_count: u16 = @intCast(points_list.items.len);
-                for (component.points) |p| {
-                    const px: f64 = @floatFromInt(p.x);
-                    const py: f64 = @floatFromInt(p.y);
-                    const nx = xx * px + xy * py + dx;
-                    const ny = yx * px + yy * py + dy;
-                    points_list.append(alloc, .{
-                        .x = clampToI16(@intFromFloat(@round(nx))),
-                        .y = clampToI16(@intFromFloat(@round(ny))),
-                        .on_curve = p.on_curve,
-                    }) catch return error.OutOfMemory;
-                }
-                try appendShiftedEnds(alloc, &ends_list, component.end_points_of_contours, base_point_count);
-
-                more = (flags & 0x0020) != 0;
-                last_flags = flags;
+                try appendComponent(alloc, &points_list, &ends_list, h, .{ h.arg1, h.arg2 }, component);
             }
 
             var instructions: []const u8 = &.{};
-            if (last_flags & 0x0100 != 0) {
+            if (last_has_instructions) {
                 const instruction_length = try cursor.readU16();
                 instructions = try cursor.readBytes(instruction_length);
             }
@@ -1688,6 +1913,54 @@ pub const Table = struct {
 
         fn clampToI16(v: i32) i16 {
             return @intCast(std.math.clamp(v, std.math.minInt(i16), std.math.maxInt(i16)));
+        }
+
+        /// FreeType's `TT_Process_Composite_Component` in font units: transform
+        /// the component, then offset it by `xy` (already gvar-varied) or, for
+        /// point-matching args, by composite point arg1 minus component point
+        /// arg2.
+        fn appendComponent(
+            alloc: Allocator,
+            points_list: *std.ArrayList(Point),
+            ends_list: *std.ArrayList(u16),
+            h: ComponentHeader,
+            xy: [2]f64,
+            component: Outline,
+        ) (Font.ParseError || error{OutOfMemory})!void {
+            if (points_list.items.len + component.points.len > std.math.maxInt(u16))
+                return error.InvalidTableFormat;
+            const base_point_count: u16 = @intCast(points_list.items.len);
+            var dx: f64 = undefined;
+            var dy: f64 = undefined;
+            if (h.args_are_xy) {
+                dx, dy = componentXyOffset(h, xy[0], xy[1]);
+            } else {
+                const anchor = h.pointIndices();
+                if (anchor[0] >= points_list.items.len or anchor[1] >= component.points.len) return error.InvalidTableFormat;
+                const p1 = points_list.items[anchor[0]];
+                const p2 = component.points[anchor[1]];
+                const p2x: f64 = @floatFromInt(p2.x);
+                const p2y: f64 = @floatFromInt(p2.y);
+                dx = @as(f64, @floatFromInt(p1.x)) - (h.xx * p2x + h.xy * p2y);
+                dy = @as(f64, @floatFromInt(p1.y)) - (h.yx * p2x + h.yy * p2y);
+            }
+            for (component.points) |p| {
+                const px: f64 = @floatFromInt(p.x);
+                const py: f64 = @floatFromInt(p.y);
+                points_list.append(alloc, .{
+                    .x = clampToI16(@intFromFloat(std.math.clamp(@round(h.xx * px + h.xy * py + dx), std.math.minInt(i32), std.math.maxInt(i32)))),
+                    .y = clampToI16(@intFromFloat(std.math.clamp(@round(h.yx * px + h.yy * py + dy), std.math.minInt(i32), std.math.maxInt(i32)))),
+                    .on_curve = p.on_curve,
+                }) catch return error.OutOfMemory;
+            }
+            try appendShiftedEnds(alloc, ends_list, component.end_points_of_contours, base_point_count);
+        }
+
+        /// A component's xy offset, scaled by its transform when
+        /// SCALED_COMPONENT_OFFSET is set (FreeType's mac_xscale/mac_yscale).
+        pub fn componentXyOffset(h: ComponentHeader, x: f64, y: f64) struct { f64, f64 } {
+            if (!h.has_scale or !h.scaled_component_offset) return .{ x, y };
+            return .{ x * std.math.hypot(h.xx, h.xy), y * std.math.hypot(h.yy, h.yx) };
         }
 
         /// Rebases a component's contour ends onto the flattened point list.
@@ -1714,6 +1987,8 @@ pub const Table = struct {
             glyph_index: u16,
             more: bool,
             args_are_xy: bool,
+            /// xy offset, or with `args_are_xy` unset the composite and
+            /// component point numbers to match.
             arg1: f64,
             arg2: f64,
             xx: f64,
@@ -1725,6 +2000,10 @@ pub const Table = struct {
             scaled_component_offset: bool,
             use_my_metrics: bool,
             we_have_instructions: bool,
+
+            pub fn pointIndices(h: ComponentHeader) [2]usize {
+                return .{ @intFromFloat(h.arg1), @intFromFloat(h.arg2) };
+            }
         };
 
         fn readComponentHeader(cursor: *Cursor) Font.ParseError!ComponentHeader {
@@ -1739,16 +2018,16 @@ pub const Table = struct {
                     arg1 = @floatFromInt(try cursor.readI16());
                     arg2 = @floatFromInt(try cursor.readI16());
                 } else {
-                    _ = try cursor.readU16();
-                    _ = try cursor.readU16();
+                    arg1 = @floatFromInt(try cursor.readU16());
+                    arg2 = @floatFromInt(try cursor.readU16());
                 }
             } else {
                 if (args_are_xy) {
                     arg1 = @floatFromInt(try cursor.readI8());
                     arg2 = @floatFromInt(try cursor.readI8());
                 } else {
-                    _ = try cursor.readU8();
-                    _ = try cursor.readU8();
+                    arg1 = @floatFromInt(try cursor.readU8());
+                    arg2 = @floatFromInt(try cursor.readU8());
                 }
             }
 
@@ -2014,7 +2293,7 @@ pub const Table = struct {
             const n = headers.items.len;
             const extended = try alloc.alloc(gvar.Point2, n + 4);
             defer alloc.free(extended);
-            for (extended[0..n], headers.items) |*e, h| e.* = .{ .x = h.arg1, .y = h.arg2 };
+            for (extended[0..n], headers.items) |*e, h| e.* = if (h.args_are_xy) .{ .x = h.arg1, .y = h.arg2 } else .{ .x = 0, .y = 0 };
             extended[n] = .{ .x = pp1x, .y = 0 };
             extended[n + 1] = .{ .x = pp2x, .y = 0 };
             extended[n + 2] = .{ .x = 0, .y = 0 };
@@ -2030,12 +2309,6 @@ pub const Table = struct {
             defer ends_list.deinit(alloc);
 
             for (headers.items, 0..) |h, i| {
-                // NOTE: point-matching composite args (ARGS_ARE_XY_VALUES
-                // unset) are rare/deprecated; treated as a zero offset here
-                // too, matching `decodeCompositeGlyph`.
-                const dx = if (h.args_are_xy) extended[i].x else 0;
-                const dy = if (h.args_are_xy) extended[i].y else 0;
-
                 const component = try outlineVariedRecursive(
                     alloc,
                     glyf_data,
@@ -2053,21 +2326,7 @@ pub const Table = struct {
                 defer alloc.free(component.points);
                 defer alloc.free(component.end_points_of_contours);
 
-                if (points_list.items.len + component.points.len > std.math.maxInt(u16))
-                    return error.InvalidTableFormat;
-                const base_point_count: u16 = @intCast(points_list.items.len);
-                for (component.points) |p| {
-                    const px: f64 = @floatFromInt(p.x);
-                    const py: f64 = @floatFromInt(p.y);
-                    const nx = h.xx * px + h.xy * py + dx;
-                    const ny = h.yx * px + h.yy * py + dy;
-                    points_list.append(alloc, .{
-                        .x = clampToI16(@intFromFloat(@round(nx))),
-                        .y = clampToI16(@intFromFloat(@round(ny))),
-                        .on_curve = p.on_curve,
-                    }) catch return error.OutOfMemory;
-                }
-                try appendShiftedEnds(alloc, &ends_list, component.end_points_of_contours, base_point_count);
+                try appendComponent(alloc, &points_list, &ends_list, h, .{ extended[i].x, extended[i].y }, component);
             }
 
             const ends = ends_list.toOwnedSlice(alloc) catch return error.OutOfMemory;
@@ -2675,6 +2934,8 @@ pub const Table = struct {
             global_subrs: CffIndex,
             local_subrs: CffIndex,
             vstore_offset: ?u32,
+            /// The FD's Private DICT `vsindex`, the charstring's starting one.
+            vsindex: u32 = 0,
         };
 
         pub fn charstringAndSubrsForGlyph(cff2_data: []const u8, glyph_id: u16) (Font.ParseError || error{OutOfMemory})!CharstringAndSubrs {
@@ -2700,13 +2961,15 @@ pub const Table = struct {
             if (top.fdselect_offset) |fdsel_off| fd = try fdForGlyph(cff2_data, fdsel_off, glyph_id);
 
             var local_subrs = CffIndex.empty(cff2_data);
+            var vsindex: u32 = 0;
             if (top.fdarray_offset) |fda_off| {
                 const fdarray = (try readCffIndex(cff2_data, fda_off, true)).index;
                 const fd_dict = try parseCffDict(try fdarray.get(fd));
                 local_subrs = try localSubrsFromPrivate(cff2_data, fd_dict, true);
+                if (fd_dict.private_size != 0) vsindex = (try parseCffDict(try sliceChecked(cff2_data, fd_dict.private_offset, fd_dict.private_size))).vsindex;
             }
 
-            return .{ .charstring = charstring, .global_subrs = global_subrs, .local_subrs = local_subrs, .vstore_offset = top.vstore_offset };
+            return .{ .charstring = charstring, .global_subrs = global_subrs, .local_subrs = local_subrs, .vstore_offset = top.vstore_offset, .vsindex = vsindex };
         }
 
         pub fn glyphBounds(
@@ -2717,36 +2980,31 @@ pub const Table = struct {
         ) (Font.ParseError || error{OutOfMemory})!cff.Bounds {
             // TODO(rasterization): alloc unused, see cff.glyphBounds.
             _ = alloc;
-            // NOTE: bbox is computed against the values on the stack after
-            // `blend` discards its region deltas, which is exactly the
-            // default-instance result whenever normalized_coords is all
-            // zero (every region's scalar is 0 at the default location).
-            // Non-default instancing would need the deltas applied, which
-            // this parsing-layer bbox helper deliberately doesn't do yet.
-            _ = normalized_coords;
             const parts = try charstringAndSubrs(cff2_data, glyph_id);
             var interp = CharstringInterp.init(parts.global_subrs, parts.local_subrs, true, .{ .data = cff2_data, .vstore_offset = parts.vstore_offset });
+            interp.startBlend(parts.vsindex, normalized_coords);
             try interp.run(parts.charstring);
             return interp.finalBounds();
         }
 
         /// Decodes a glyph's CFF2 charstring into path segments (font
-        /// units, unscaled, default/non-instanced location) for
+        /// units, unscaled, at `normalized_coords`; empty is the default) for
         /// rasterization via `rasterization.rasterizeCff` — CFF2 charstrings
         /// decode to the same cubic segment shape as CFF1, so no separate
         /// rasterizer entry point is needed. Caller owns the returned slice
         /// (`alloc.free(outline.segments)`).
-        pub fn outline(alloc: Allocator, cff2_data: []const u8, glyph_id: u16) (Font.ParseError || error{OutOfMemory})!cff.Outline {
+        pub fn outline(alloc: Allocator, cff2_data: []const u8, glyph_id: u16, normalized_coords: []const f32) (Font.ParseError || error{OutOfMemory})!cff.Outline {
             const parts = try charstringAndSubrs(cff2_data, glyph_id);
-            return outlineFromParts(alloc, cff2_data, parts);
+            return outlineFromParts(alloc, cff2_data, parts, normalized_coords);
         }
 
         /// Like `outline`, but takes an already-resolved `CharstringAndSubrs`
         /// instead of re-deriving it from `cff2_data` -- lets fuzzing swap in
         /// an adversarial charstring while keeping real global/local subrs
         /// and vstore from a parseable font.
-        pub fn outlineFromParts(alloc: Allocator, cff2_data: []const u8, parts: CharstringAndSubrs) (Font.ParseError || error{OutOfMemory})!cff.Outline {
+        pub fn outlineFromParts(alloc: Allocator, cff2_data: []const u8, parts: CharstringAndSubrs, normalized_coords: []const f32) (Font.ParseError || error{OutOfMemory})!cff.Outline {
             var interp = CharstringInterp.init(parts.global_subrs, parts.local_subrs, true, .{ .data = cff2_data, .vstore_offset = parts.vstore_offset });
+            interp.startBlend(parts.vsindex, normalized_coords);
             interp.emit_segments = std.ArrayListUnmanaged(cff.Segment).empty;
             errdefer interp.emit_segments.?.deinit(alloc);
             interp.emit_alloc = alloc;
@@ -3013,6 +3271,23 @@ pub const Table = struct {
         pub fn version(data: []const u8) u16 {
             if (data.len < 2) return 0;
             return std.mem.readInt(u16, data[0..2], .big);
+        }
+
+        pub const no_variation: u32 = 0xFFFFFFFF;
+
+        /// hb's `ItemVarStoreInstancer`: `var_index` goes through the
+        /// header's DeltaSetIndexMap (@26) when present, then the
+        /// ItemVariationStore (@30).
+        pub fn variationDelta(data: []const u8, var_index: u32, normalized_coords: []const f32) f32 {
+            if (normalized_coords.len == 0 or var_index == no_variation or version(data) == 0 or data.len < 34) return 0;
+            const store_offset = std.mem.readInt(u32, data[30..][0..4], .big);
+            if (store_offset == 0 or store_offset >= data.len) return 0;
+            const map_offset = std.mem.readInt(u32, data[26..][0..4], .big);
+            const entry: HVAR.MapEntry = if (map_offset != 0)
+                HVAR.deltaSetIndexMapLookup(data, map_offset, var_index) orelse return 0
+            else
+                .{ .outer = @truncate(var_index >> 16), .inner = @truncate(var_index) };
+            return HVAR.itemDelta(data, store_offset, entry.outer, entry.inner, normalized_coords);
         }
 
         pub fn baseGlyphs(alloc: Allocator, data: []const u8) (Font.ParseError || error{OutOfMemory})![]const BaseGlyph {
@@ -4277,10 +4552,11 @@ const CffDict = struct {
     is_cid: bool = false,
     vstore_offset: ?u32 = null,
     subrs_offset: ?u32 = null,
+    vsindex: u32 = 0,
 };
 
 fn numToU32(v: f64) u32 {
-    if (v < 0) return 0;
+    if (!(v >= 0)) return 0;
     if (v > @as(f64, std.math.maxInt(u32))) return std.math.maxInt(u32);
     return @intFromFloat(v);
 }
@@ -4304,6 +4580,9 @@ fn parseCffDict(data: []const u8) Font.ParseError!CffDict {
                 },
                 19 => if (n >= 1) {
                     result.subrs_offset = numToU32(operands[0]);
+                },
+                22 => if (n >= 1) {
+                    result.vsindex = numToU32(operands[0]);
                 },
                 24 => if (n >= 1) {
                     result.vstore_offset = numToU32(operands[0]);
@@ -4530,24 +4809,6 @@ const VstoreContext = struct {
     vstore_offset: ?u32,
 };
 
-fn regionCountForVsIndex(ctx: VstoreContext, vsindex: u32) Font.ParseError!u16 {
-    const vstore_off = ctx.vstore_offset orelse return 0;
-    var cursor = Cursor{ .data = ctx.data, .pos = vstore_off };
-    _ = try cursor.readU16();
-    const store_start = cursor.pos;
-    const format = try cursor.readU16();
-    if (format != 1) return error.InvalidTableFormat;
-    _ = try cursor.readU32();
-    const item_count = try cursor.readU16();
-    if (vsindex >= item_count) return error.InvalidTableFormat;
-    try cursor.skip(@as(usize, vsindex) * 4);
-    const subtable_offset = try cursor.readU32();
-    var sub_cursor = Cursor{ .data = ctx.data, .pos = store_start + subtable_offset };
-    _ = try sub_cursor.readU16(); // itemCount
-    _ = try sub_cursor.readU16(); // wordDeltaCount (long/short-word flag + word count, not the region count)
-    return sub_cursor.readU16(); // regionIndexCount
-}
-
 fn cubicExtrema(p0: f64, p1: f64, p2: f64, p3: f64, min_v: *f64, max_v: *f64) void {
     min_v.* = @min(min_v.*, @min(p0, p3));
     max_v.* = @max(max_v.*, @max(p0, p3));
@@ -4608,6 +4869,12 @@ const CharstringInterp = struct {
     /// a `vsindex` operator changes it — re-reading the ItemVariationStore
     /// header per blend is pure overhead on blend-heavy CFF2 charstrings.
     region_count: ?u16 = null,
+    /// Empty or all-zero means the default instance: `blend` drops deltas.
+    coords: []const f32 = &.{},
+    /// Per-region scalars for `vsindex` at `coords`, valid up to
+    /// `region_count`. A blend needs k*(regions+1) <= 513 operands, so
+    /// more regions than this can never blend.
+    blend_scalars: [512]f64 = undefined,
 
     /// CFF2's operand stack is 513 deep (CFF1's is 48); `blend` on a font
     /// with many masters overflows the CFF1 limit, and `push` drops silently
@@ -4736,20 +5003,70 @@ const CharstringInterp = struct {
         try self.run(sub);
     }
 
+    fn startBlend(self: *CharstringInterp, vsindex: u32, coords: []const f32) void {
+        self.vsindex = vsindex;
+        self.region_count = null;
+        self.coords = for (coords) |c| {
+            if (c != 0) break coords;
+        } else &.{};
+    }
+
+    /// hb's `cff2_cs_interp_env_t::process_blend`: region count for
+    /// `vsindex`, plus its region scalars at `coords`.
+    fn loadBlendRegions(self: *CharstringInterp) Font.ParseError!u16 {
+        const data = self.vstore.data;
+        const vstore_off = self.vstore.vstore_offset orelse return 0;
+        var cursor = Cursor{ .data = data, .pos = vstore_off };
+        _ = try cursor.readU16();
+        const store_start = cursor.pos;
+        const format = try cursor.readU16();
+        if (format != 1) return error.InvalidTableFormat;
+        const region_list_offset = try cursor.readU32();
+        const item_count = try cursor.readU16();
+        if (self.vsindex >= item_count) return error.InvalidTableFormat;
+        try cursor.skip(@as(usize, self.vsindex) * 4);
+        const subtable_offset = try cursor.readU32();
+        var sub_cursor = Cursor{ .data = data, .pos = store_start + subtable_offset };
+        _ = try sub_cursor.readU16(); // itemCount
+        _ = try sub_cursor.readU16(); // wordDeltaCount
+        const region_index_count = try sub_cursor.readU16();
+        if (region_index_count > self.blend_scalars.len) return error.InvalidTableFormat;
+        if (self.coords.len == 0) return region_index_count;
+
+        var list_cursor = Cursor{ .data = data, .pos = store_start + region_list_offset };
+        const axis_count = try list_cursor.readU16();
+        const region_count = try list_cursor.readU16();
+        for (self.blend_scalars[0..region_index_count]) |*scalar| {
+            const region_index = try sub_cursor.readU16();
+            if (region_index >= region_count) return error.InvalidTableFormat;
+            scalar.* = Table.HVAR.regionScalar(data, store_start + region_list_offset, axis_count, region_index, self.coords);
+        }
+        return region_index_count;
+    }
+
     fn doBlend(self: *CharstringInterp) (Font.ParseError || error{OutOfMemory})!void {
         if (self.sp == 0) return error.InvalidTableFormat;
         self.sp -= 1;
         const k_f = self.stack[self.sp];
-        if (k_f < 0) return error.InvalidTableFormat;
+        if (!(k_f >= 0 and k_f <= @as(f64, @floatFromInt(self.stack.len)))) return error.InvalidTableFormat;
         const k: usize = @intFromFloat(k_f);
         const region_count = self.region_count orelse blk: {
-            const n = try regionCountForVsIndex(self.vstore, self.vsindex);
+            const n = try self.loadBlendRegions();
             self.region_count = n;
             break :blk n;
         };
         const total = k * (1 + @as(usize, region_count));
         if (total > self.sp) return error.InvalidTableFormat;
-        self.sp = self.sp - total + k;
+        const base = self.sp - total;
+        if (self.coords.len != 0) {
+            const scalars = self.blend_scalars[0..region_count];
+            for (0..k) |i| {
+                var value = self.stack[base + i];
+                for (self.stack[base + k + i * region_count ..][0..region_count], scalars) |delta, scalar| value += delta * scalar;
+                self.stack[base + i] = value;
+            }
+        }
+        self.sp = base + k;
     }
 
     fn hflex(self: *CharstringInterp) (Font.ParseError || error{OutOfMemory})!void {
@@ -4927,7 +5244,7 @@ const CharstringInterp = struct {
                 },
                 15 => {
                     if (self.sp >= 1) {
-                        self.vsindex = @intFromFloat(@max(self.stack[0], 0));
+                        self.vsindex = numToU32(self.stack[0]);
                         self.region_count = null;
                     }
                     self.clearStack();

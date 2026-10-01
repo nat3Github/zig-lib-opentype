@@ -347,6 +347,9 @@ pub const Buffer = struct {
     /// Operation budget consumed by cluster/flag-propagation work, mirroring
     /// hb's max_ops guard against O(n^2)-ish blowup on adversarial buffers.
     max_ops: i64 = std.math.maxInt(i64),
+    /// hb's max_len: caps how far GSUB can grow the buffer (MultipleSubst
+    /// fans one glyph out to 65535). Set from the input length by `enter`.
+    max_len: usize = std.math.maxInt(usize),
     successful: bool = true,
     /// hb's `random_state`: the minstd_rand stream the 'rand' feature draws
     /// alternates from. Seeded like hb so a buffer shapes identically.
@@ -416,6 +419,13 @@ pub const Buffer = struct {
         self.* = undefined;
     }
 
+    /// hb_buffer_t::enter's budgets, with hb-limits.hh's factors.
+    pub fn enter(self: *Buffer) void {
+        const input_len = self.info.items.len;
+        self.max_len = @max(std.math.mul(usize, input_len, 256) catch std.math.maxInt(usize), 65536);
+        self.max_ops = @max(std.math.mul(i64, @intCast(input_len), 4096) catch std.math.maxInt(i64), 65536);
+    }
+
     pub fn len(self: Buffer) usize {
         return self.info.items.len;
     }
@@ -432,9 +442,15 @@ pub const Buffer = struct {
     /// hb's `make_room_for`: an output that would overrun input not yet read
     /// can no longer share `info`, so copy what is committed into `out_info`
     /// and run split from here to the end of the pass.
-    fn makeRoomFor(self: *Buffer, num_in: usize, num_out: usize) !void {
-        if (self.out_split or self.out_len + num_out <= self.idx + num_in) return;
+    /// False (and `successful` cleared) once the output would pass `max_len`.
+    fn makeRoomFor(self: *Buffer, num_in: usize, num_out: usize) !bool {
+        if (self.out_len + num_out > self.max_len) {
+            self.successful = false;
+            return false;
+        }
+        if (self.out_split or self.out_len + num_out <= self.idx + num_in) return true;
         try self.unsplitToSplit();
+        return true;
     }
 
     fn unsplitToSplit(self: *Buffer) !void {
@@ -512,7 +528,11 @@ pub const Buffer = struct {
 
         const orig_info = if (self.idx < self.info.items.len) self.cur(0) else self.prevInfo();
 
-        try self.makeRoomFor(num_in, glyph_ids.len);
+        // Over budget, still consume the input so callers' loops terminate.
+        if (!try self.makeRoomFor(num_in, glyph_ids.len)) {
+            self.idx += num_in;
+            return;
+        }
         for (glyph_ids) |gid| {
             var glyph_info = orig_info;
             glyph_info.codepoint = gid;
@@ -534,7 +554,7 @@ pub const Buffer = struct {
     }
 
     pub fn outputInfo(self: *Buffer, glyph_info: GlyphInfo) !void {
-        try self.makeRoomFor(0, 1);
+        if (!try self.makeRoomFor(0, 1)) return;
         try self.outAppend(glyph_info);
         self.digest.add(glyph_info.codepoint);
     }

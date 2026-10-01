@@ -2278,10 +2278,8 @@ pub const table_tag_hvar = Tag{ 'H', 'V', 'A', 'R' };
 /// Ported from hb-ot-shape.cc's `hb_ot_position_default`: writes each
 /// glyph's hmtx advance width into its position record before GPOS runs, so
 /// PairPos/mark-attachment math (and the post-GPOS steps below) has a real
-/// baseline to adjust instead of zero. Horizontal only - no `vmtx` reader
-/// exists in this port yet, so vertical text's y_advance stays 0 (same
-/// "vertical writing mode not supported" gap already flagged elsewhere in
-/// this component).
+/// baseline to adjust instead of zero. Horizontal only: vertical shaping
+/// (vmtx/VORG advances and origins, `vert`/`vrt2`) is not ported.
 /// hb's `get_glyph_h_advance` in font units: hmtx plus HVAR at the
 /// shaping coords.
 pub const HorizontalMetrics = struct {
@@ -2509,45 +2507,40 @@ pub fn finishGposOffsets(buffer: *Buffer, direction: Direction) void {
     }
 }
 
-// Unicode normalization (ported from hb-ot-shape-normalize.cc's
-// _hb_ot_shape_normalize) plus joiner (ZWJ/ZWNJ) skip handling. Runs once,
-// on Unicode codepoints, before the codepoint field is overwritten with a
-// glyph id (see GlyphInfo's var1 doc comment and `mapGlyphsFast`).
-//
-// Scope cuts vs. hb-ot-shape-normalize.cc, all because this port has no
-// complex shapers yet (phase-1 scope, see this file's top doc comment) and
-// no bidi/native-direction buffer reversal yet:
-// - Normalization mode is hardcoded to COMPOSED_DIACRITICS. hb's `AUTO`
-//   mode picks this same mode whichever way `plan->has_gpos_mark` goes
-//   (both branches of that switch assign the same value - see the comment
-//   left in place in hb-ot-shape-normalize.cc), so this isn't a behavioral
-//   narrowing, just skipping a dead branch. `might_short_circuit` is
-//   therefore always true and `always_short_circuit` always false.
-// - `decompose`/`compose` are always `unicode.decomposeCanonical`/
-//   `composeCanonical` - no per-shaper override (that mechanism exists
-//   solely for complex shapers, e.g. Indic disallowing matra recomposition).
-// - Variation-selector cluster handling (`handle_variation_selector_cluster`)
-//   is not ported: a font-unsupported base+VS pair falls through to being
-//   decomposed/passed-through character-by-character instead of getting
-//   VS-aware GSUB glyph substitution. Rare in practice (most fonts either
-//   fully support their VS sequences via cmap format 14, unaffected by this
-//   cut, or don't support them at all).
-// - Space fallback (`space_fallback_type`) and the U+2011 (non-breaking
-//   hyphen) no-glyph fallback are not ported - a font missing a space
-//   variant or U+2011 glyph gets .notdef instead of a fallback substitute.
-// - The CGJ (U+034F) reorder-blocking-check special case is not ported -
-//   this port has no "hidden but not ignorable" glyph-flag infrastructure
-//   for the skip iterator to consult (see hb-ot-layout.hh's UPROPS_MASK_HIDDEN),
-//   which is what that special case exists to protect.
-// - hb_ensure_native_direction is not ported; hb_set_unicode_props's
-//   grapheme-continuation tracking and hb_form_clusters are, as
-//   normalize.zig's `formClusters`.
-//
-// Joiner (ZWJ/ZWNJ) handling: hb's skip iterator ignores ZWJ/ZWNJ during
-// lookup-flag glyph matching based on per-lookup `auto_zwnj`/`auto_zwj` flags
-// (see `shouldSkipGlyph`'s doc comment) that a complex shaper can override to
-// "manual" for specific features. Since this port has no complex shapers,
-// those flags are always "auto" (true), so ZWJ/ZWNJ are unconditionally
-// skippable - `is_zwj`/`is_zwnj` on GlyphInfo (set once here from the
-// original codepoint, before it's overwritten with a glyph id) are all
-// `shouldSkipGlyph` needs.
+/// hb's `hb_ot_layout_kern`: legacy `kern` format 0 pairs through
+/// hb-kern.hh's `hb_kern_machine_t`, after GPOS. Horizontal text only.
+pub fn applyLegacyKern(kern_data: []const u8, buffer: *Buffer, gdef: Gdef, kern_mask: u32, direction: Direction) void {
+    var subtables = parsing.Table.kern.iterate(kern_data) orelse return;
+    const backward = direction == .right_to_left or direction == .bottom_to_top;
+    while (subtables.next()) |subtable| {
+        // ponytail: cross-stream subtables need hb's attach-chain setup; rare.
+        if (subtable.variation or !subtable.horizontal or subtable.cross_stream) continue;
+        // Pairs are visual left/right, so backward text kerns reversed.
+        if (backward) buffer.reverse();
+        defer if (backward) buffer.reverse();
+        const skip: Skip = .{ .zwnj = true, .zwj = true, .hidden = true };
+        const infos = buffer.info.items;
+        var i: usize = 0;
+        while (i < infos.len) {
+            if (infos[i].mask & kern_mask == 0) {
+                i += 1;
+                continue;
+            }
+            const j = nextUnskippedIn(infos, gdef, lookup_flag_ignore_marks, skip, i + 1) orelse break;
+            if (infos[j].mask & kern_mask == 0) {
+                i = j + 1;
+                continue;
+            }
+            const kern: i32 = subtable.value(@truncate(infos[i].codepoint), @truncate(infos[j].codepoint));
+            if (kern != 0) {
+                const kern1 = kern >> 1;
+                const kern2 = kern - kern1;
+                buffer.posAt(i).x_advance += kern1;
+                buffer.posAt(j).x_advance += kern2;
+                buffer.posAt(j).x_offset += kern2;
+                buffer.unsafeToBreak(i, j + 1);
+            }
+            i = j;
+        }
+    }
+}

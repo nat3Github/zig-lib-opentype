@@ -177,10 +177,24 @@ pub fn scaleCffPoint(p: parsing.Table.cff.Point, scale: i32, phase: SubpixelOffs
     return .{ .x = ftMulFix(p.x, scale) + phase.x, .y = ftMulFix(p.y, scale) + phase.y };
 }
 
+/// Whole pixels for a caller's ppem, clamped to u16 like FT_Request_Size so
+/// NaN or a huge size can't reach an illegal float-to-int cast.
+pub fn roundedPpem(ppem: f32) u16 {
+    if (!(ppem > 0)) return 0;
+    return @intFromFloat(@min(@round(ppem), std.math.maxInt(u16)));
+}
+
+/// The caller's ppem as an `FT_Set_Char_Size` 26.6 request, same clamp as
+/// `roundedPpem`. Unhinted scaling keeps the fraction, like FreeType's.
+pub fn ppem26Dot6(ppem: f32) i32 {
+    if (!(ppem > 0)) return 0;
+    return @intFromFloat(@min(@round(ppem * 64), std.math.maxInt(u16) * 64));
+}
+
 /// `FT_GlyphSlot_Embolden`'s strength for `ppem`, F26Dot6. The same value
 /// widens the advance and raises the top.
 pub fn emboldenStrength(ppem: f32) i32 {
-    const x_ppem: i64 = @intFromFloat(std.math.clamp(@round(ppem), 0, std.math.maxInt(u16)));
+    const x_ppem: i64 = roundedPpem(ppem);
     return @intCast(@divTrunc(x_ppem * 0x0AAA, 1024));
 }
 
@@ -387,13 +401,13 @@ const max_bitmap_pixels: i64 = 1 << 26;
 
 /// Grid-fits a control box to pixel bounds in i64 — post-hinting F26Dot6
 /// coords can sit near maxInt(i32), where `+ 63` overflows.
-const GridFit = struct {
+pub const GridFit = struct {
     x_min_px: i32,
     y_max_px: i32,
     width: i32,
     height: i32,
 
-    fn compute(min_x: i32, min_y: i32, max_x: i32, max_y: i32) GridFit {
+    pub fn compute(min_x: i32, min_y: i32, max_x: i32, max_y: i32) GridFit {
         const x_min_px = @as(i64, min_x) >> 6;
         const y_min_px = @as(i64, min_y) >> 6;
         const x_max_px = (@as(i64, max_x) + 63) >> 6;
@@ -597,41 +611,39 @@ fn translateBox(p: *IPoint, x_min_px: i32, y_min_px: i32) void {
 }
 
 /// `COLR` spec, "Extend" modes (pad/repeat/reflect), applied over stops
-/// assumed sorted by `offset` ascending (true for any spec-conformant
-/// font; a font with unsorted stops is out of scope, NOTE: no sort).
-/// Duplicate-offset "first stop below / last stop at-or-above" tie-break
-/// is not special-cased — real fonts essentially never hit it.
+/// sorted by `offset` ascending (the COLR walker sorts them, as hb does).
+/// Past either end the outermost stop wins, so coincident end stops
+/// resolve like cairo's pad.
 const ColorSample = struct { color: Rgba, alpha: f32 };
 
 fn resolveColorLine(stops: []const GradientStop, extend: u8, t_in: f64) ColorSample {
-    if (stops.len == 1) return .{ .color = stops[0].color, .alpha = stops[0].alpha };
+    // Degenerate geometry yields a non-finite t.
+    if (stops.len == 1 or !std.math.isFinite(t_in)) return .{ .color = stops[0].color, .alpha = stops[0].alpha };
 
-    const lo = stops[0].offset;
-    const hi = stops[stops.len - 1].offset;
-    var t = t_in;
-    if (hi <= lo) {
-        t = if (t < lo) lo - 1 else hi;
-    } else {
-        const span = hi - lo;
-        switch (extend) {
-            1 => t = lo + @mod(t - lo, span), // repeat
-            2 => { // reflect
-                const m = @mod(t - lo, 2.0 * span);
-                t = if (m <= span) lo + m else lo + (2.0 * span - m);
-            },
-            else => t = std.math.clamp(t, lo, hi), // pad (also the fallback for an invalid extend value)
-        }
-    }
+    const first = stops[0];
+    const last = stops[stops.len - 1];
+    const lo = first.offset;
+    const hi = last.offset;
+    if (hi <= lo) return if (t_in < lo) .{ .color = first.color, .alpha = first.alpha } else .{ .color = last.color, .alpha = last.alpha };
+    const span = hi - lo;
+    const t = switch (extend) {
+        1 => lo + @mod(t_in - lo, span), // repeat
+        2 => blk: { // reflect
+            const m = @mod(t_in - lo, 2.0 * span);
+            break :blk if (m <= span) lo + m else lo + (2.0 * span - m);
+        },
+        else => std.math.clamp(t_in, lo, hi), // pad (also the fallback for an invalid extend value)
+    };
+    if (t >= hi) return .{ .color = last.color, .alpha = last.alpha };
 
     var i: usize = 1;
-    while (i < stops.len and stops[i].offset < t) : (i += 1) {}
-    if (i >= stops.len) return .{ .color = stops[stops.len - 1].color, .alpha = stops[stops.len - 1].alpha };
-    if (i == 0) return .{ .color = stops[0].color, .alpha = stops[0].alpha };
+    while (stops[i].offset < t) : (i += 1) {}
 
     const a = stops[i - 1];
     const b = stops[i];
     if (b.offset == a.offset) return .{ .color = b.color, .alpha = b.alpha };
-    const f = (t - a.offset) / (b.offset - a.offset);
+    // Clamped so caller-built unsorted stops can't push the lerp out of u8.
+    const f = std.math.clamp((t - a.offset) / (b.offset - a.offset), 0, 1);
     const lerpU8 = struct {
         fn lerpU8(x: u8, y: u8, w: f64) u8 {
             return @intFromFloat(@round(@as(f64, @floatFromInt(x)) + (@as(f64, @floatFromInt(y)) - @as(f64, @floatFromInt(x))) * w));

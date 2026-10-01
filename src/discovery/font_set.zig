@@ -129,16 +129,7 @@ pub const Face = struct {
 /// Parses face `collection_index` of `bytes`, a plain sfnt or a .ttc.
 pub fn parseFace(gpa: std.mem.Allocator, bytes: []const u8, collection_index: u32) (parsing.Font.ParseError || error{OutOfMemory})!parsing.Font {
     if (bytes.len < 4 or !std.mem.eql(u8, bytes[0..4], "ttcf")) return parsing.Font.parse(gpa, bytes);
-    const collection = try parsing.Collection.parse(gpa, bytes);
-    defer gpa.free(collection.fonts);
-    if (collection_index >= collection.fonts.len) {
-        for (collection.fonts) |f| f.deinit(gpa);
-        return error.InvalidCollection;
-    }
-    for (collection.fonts, 0..) |f, i| {
-        if (i != collection_index) f.deinit(gpa);
-    }
-    return collection.fonts[collection_index];
+    return parsing.Collection.parseFace(gpa, bytes, collection_index);
 }
 
 pub const web_fallback_enabled = font_fallback;
