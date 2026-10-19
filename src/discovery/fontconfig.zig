@@ -113,9 +113,10 @@ const Lib = struct {
         self.handle = maybe_handle orelse return error.LibraryNotFound;
         errdefer self.handle.close();
 
-        inline for (@typeInfo(Lib).@"struct".fields) |field| {
-            if (comptime std.mem.eql(u8, field.name, "handle")) continue;
-            @field(self, field.name) = self.handle.lookup(field.type, field.name) orelse
+        const lib_info = @typeInfo(Lib).@"struct";
+        inline for (lib_info.field_names, lib_info.field_types) |field_name, FieldType| {
+            if (comptime std.mem.eql(u8, field_name, "handle")) continue;
+            @field(self, field_name) = self.handle.lookup(FieldType, field_name) orelse
                 return error.SymbolNotFound;
         }
         return self;
@@ -173,7 +174,7 @@ pub const Fontconfig = struct {
             family_name;
 
         var name_z_buf: [256]u8 = undefined;
-        const name_z = std.fmt.bufPrintZ(&name_z_buf, "{s}", .{resolved_name}) catch return discovery.SelectionError.NotFound;
+        const name_z = std.fmt.bufPrintSentinel(&name_z_buf, "{s}", .{resolved_name}, 0) catch return discovery.SelectionError.NotFound;
 
         const pattern = self.lib.FcNameParse(name_z.ptr) orelse return discovery.SelectionError.NotFound;
         defer self.lib.FcPatternDestroy(pattern);
@@ -279,7 +280,7 @@ pub const Fontconfig = struct {
         }
         if (self.language) |tag| {
             var language_buf: [16]u8 = undefined;
-            if (std.fmt.bufPrintZ(&language_buf, "{s}", .{fontconfigLanguage(tag)})) |language| {
+            if (std.fmt.bufPrintSentinel(&language_buf, "{s}", .{fontconfigLanguage(tag)}, 0)) |language| {
                 _ = self.lib.FcPatternAddString(pattern, FC_LANG, language.ptr);
             } else |_| {}
         }
@@ -303,7 +304,7 @@ pub const Fontconfig = struct {
 
     fn selectGenericFontFamily(self: *const Fontconfig, name: []const u8, name_buf: []u8) discovery.SelectionError![]const u8 {
         var buf: [256]u8 = undefined;
-        const name_z = std.fmt.bufPrintZ(&buf, "{s}", .{name}) catch return discovery.SelectionError.NotFound;
+        const name_z = std.fmt.bufPrintSentinel(&buf, "{s}", .{name}, 0) catch return discovery.SelectionError.NotFound;
 
         const pattern = self.lib.FcNameParse(name_z.ptr) orelse return discovery.SelectionError.NotFound;
         defer self.lib.FcPatternDestroy(pattern);

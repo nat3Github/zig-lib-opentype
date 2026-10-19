@@ -2363,7 +2363,7 @@ fn applySpaceFallbackAdvances(
         if (glyph_info.lig_num_comps > 1) continue;
         const divisor: i32 = switch (glyph_info.space_fallback) {
             .not_space, .space => continue,
-            .em, .em_2, .em_3, .em_4, .em_5, .em_6, .em_16 => |t| @intFromEnum(t),
+            .em, .em_2, .em_3, .em_4, .em_5, .em_6, .em_16 => |t| @backingInt(t),
             .four_em_18 => {
                 pos.x_advance = @intCast(@divTrunc(@as(i64, units_per_em) * 4, 18));
                 continue;

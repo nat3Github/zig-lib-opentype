@@ -65,10 +65,10 @@ const thai_above_start_state = [5]ThaiAboveState{ .t0, .t1, .t0, .t0, .t3 };
 const ThaiStateEdge = struct { action: ThaiAction, next: u8 };
 
 const thai_above_state_machine = [4][3]ThaiStateEdge{
-    .{ .{ .action = .nop, .next = @intFromEnum(ThaiAboveState.t3) }, .{ .action = .nop, .next = @intFromEnum(ThaiAboveState.t0) }, .{ .action = .sd, .next = @intFromEnum(ThaiAboveState.t3) } },
-    .{ .{ .action = .sl, .next = @intFromEnum(ThaiAboveState.t2) }, .{ .action = .nop, .next = @intFromEnum(ThaiAboveState.t1) }, .{ .action = .sdl, .next = @intFromEnum(ThaiAboveState.t2) } },
-    .{ .{ .action = .nop, .next = @intFromEnum(ThaiAboveState.t3) }, .{ .action = .nop, .next = @intFromEnum(ThaiAboveState.t2) }, .{ .action = .sl, .next = @intFromEnum(ThaiAboveState.t3) } },
-    .{ .{ .action = .nop, .next = @intFromEnum(ThaiAboveState.t3) }, .{ .action = .nop, .next = @intFromEnum(ThaiAboveState.t3) }, .{ .action = .nop, .next = @intFromEnum(ThaiAboveState.t3) } },
+    .{ .{ .action = .nop, .next = @backingInt(ThaiAboveState.t3) }, .{ .action = .nop, .next = @backingInt(ThaiAboveState.t0) }, .{ .action = .sd, .next = @backingInt(ThaiAboveState.t3) } },
+    .{ .{ .action = .sl, .next = @backingInt(ThaiAboveState.t2) }, .{ .action = .nop, .next = @backingInt(ThaiAboveState.t1) }, .{ .action = .sdl, .next = @backingInt(ThaiAboveState.t2) } },
+    .{ .{ .action = .nop, .next = @backingInt(ThaiAboveState.t3) }, .{ .action = .nop, .next = @backingInt(ThaiAboveState.t2) }, .{ .action = .sl, .next = @backingInt(ThaiAboveState.t3) } },
+    .{ .{ .action = .nop, .next = @backingInt(ThaiAboveState.t3) }, .{ .action = .nop, .next = @backingInt(ThaiAboveState.t3) }, .{ .action = .nop, .next = @backingInt(ThaiAboveState.t3) } },
 };
 
 const ThaiBelowState = enum(u8) { b0, b1, b2 };
@@ -76,9 +76,9 @@ const ThaiBelowState = enum(u8) { b0, b1, b2 };
 const thai_below_start_state = [5]ThaiBelowState{ .b0, .b0, .b1, .b2, .b2 };
 
 const thai_below_state_machine = [3][3]ThaiStateEdge{
-    .{ .{ .action = .nop, .next = @intFromEnum(ThaiBelowState.b0) }, .{ .action = .nop, .next = @intFromEnum(ThaiBelowState.b2) }, .{ .action = .nop, .next = @intFromEnum(ThaiBelowState.b0) } },
-    .{ .{ .action = .nop, .next = @intFromEnum(ThaiBelowState.b1) }, .{ .action = .rd, .next = @intFromEnum(ThaiBelowState.b2) }, .{ .action = .nop, .next = @intFromEnum(ThaiBelowState.b1) } },
-    .{ .{ .action = .nop, .next = @intFromEnum(ThaiBelowState.b2) }, .{ .action = .sd, .next = @intFromEnum(ThaiBelowState.b2) }, .{ .action = .nop, .next = @intFromEnum(ThaiBelowState.b2) } },
+    .{ .{ .action = .nop, .next = @backingInt(ThaiBelowState.b0) }, .{ .action = .nop, .next = @backingInt(ThaiBelowState.b2) }, .{ .action = .nop, .next = @backingInt(ThaiBelowState.b0) } },
+    .{ .{ .action = .nop, .next = @backingInt(ThaiBelowState.b1) }, .{ .action = .rd, .next = @backingInt(ThaiBelowState.b2) }, .{ .action = .nop, .next = @backingInt(ThaiBelowState.b1) } },
+    .{ .{ .action = .nop, .next = @backingInt(ThaiBelowState.b2) }, .{ .action = .sd, .next = @backingInt(ThaiBelowState.b2) }, .{ .action = .nop, .next = @backingInt(ThaiBelowState.b2) } },
 };
 
 const ThaiPuaMapping = struct { u: u16, win_pua: u16, mac_pua: u16 };
@@ -149,8 +149,8 @@ fn thaiPuaShape(cmap: ?Cmap, u: u32, action: ThaiAction) u32 {
 /// Thai GSUB entry, so PUA glyphs stand in for the state-machine-selected
 /// mark form.
 fn doThaiPuaShaping(cmap: ?Cmap, buffer: *Buffer) void {
-    var above_state: ThaiAboveState = thai_above_start_state[@intFromEnum(ThaiConsonantType.not_consonant)];
-    var below_state: ThaiBelowState = thai_below_start_state[@intFromEnum(ThaiConsonantType.not_consonant)];
+    var above_state: ThaiAboveState = thai_above_start_state[@backingInt(ThaiConsonantType.not_consonant)];
+    var below_state: ThaiBelowState = thai_below_start_state[@backingInt(ThaiConsonantType.not_consonant)];
     var base: usize = 0;
 
     const info = buffer.info.items;
@@ -158,16 +158,16 @@ fn doThaiPuaShaping(cmap: ?Cmap, buffer: *Buffer) void {
         const mt = thaiMarkType(glyph_info.codepoint);
         if (mt == .not_mark) {
             const ct = thaiConsonantType(glyph_info.codepoint);
-            above_state = thai_above_start_state[@intFromEnum(ct)];
-            below_state = thai_below_start_state[@intFromEnum(ct)];
+            above_state = thai_above_start_state[@backingInt(ct)];
+            below_state = thai_below_start_state[@backingInt(ct)];
             base = i;
             continue;
         }
 
-        const above_edge = thai_above_state_machine[@intFromEnum(above_state)][@intFromEnum(mt)];
-        const below_edge = thai_below_state_machine[@intFromEnum(below_state)][@intFromEnum(mt)];
-        above_state = @enumFromInt(above_edge.next);
-        below_state = @enumFromInt(below_edge.next);
+        const above_edge = thai_above_state_machine[@backingInt(above_state)][@backingInt(mt)];
+        const below_edge = thai_below_state_machine[@backingInt(below_state)][@backingInt(mt)];
+        above_state = @fromBackingInt(@intCast(above_edge.next));
+        below_state = @fromBackingInt(@intCast(below_edge.next));
 
         const action = if (above_edge.action != .nop) above_edge.action else below_edge.action;
 

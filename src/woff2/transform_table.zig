@@ -221,4 +221,3 @@ pub const transforms: [121]Transform = [_]Transform{
     .{ .prefix_id = kPFix_SP, .transform = kUppercaseAll, .suffix_id = kPFix_EQSQUOT },
     .{ .prefix_id = kPFix_SP, .transform = kUppercaseFirst, .suffix_id = kPFix_EQSQUOT },
 };
-

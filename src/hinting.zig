@@ -591,7 +591,7 @@ pub const Interpreter = struct {
     fn run(self: *Interpreter, code: []const u8, range: CodeRange) Error!void {
         if (code.len == 0) return;
         self.code = code;
-        self.code_ranges[@intFromEnum(range)] = code;
+        self.code_ranges[@backingInt(range)] = code;
         self.ip = 0;
         self.cur_range = range;
         self.ini_range = range;
@@ -622,7 +622,7 @@ pub const Interpreter = struct {
     }
 
     fn gotoCodeRange(self: *Interpreter, range: CodeRange, target_ip: u32) Error!void {
-        const buf = self.code_ranges[@intFromEnum(range)];
+        const buf = self.code_ranges[@backingInt(range)];
         if (buf.len == 0) return error.InvalidCodeRange;
         if (target_ip > buf.len) return error.CodeOverflow;
         self.cur_range = range;

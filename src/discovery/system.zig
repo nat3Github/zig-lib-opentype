@@ -93,7 +93,7 @@ pub fn fallbackFacePath(gpa: std.mem.Allocator, codepoint: u21, language: ?[]con
     defer backend.deinit();
     if (@hasField(SysBackend, "language")) backend.language = language;
 
-    const needs_allocator = @typeInfo(@TypeOf(SysBackend.selectFallbackForCodepoint)).@"fn".params.len == 4;
+    const needs_allocator = @typeInfo(@TypeOf(SysBackend.selectFallbackForCodepoint)).@"fn".param_types.len == 4;
     const handle: discovery.Handle = if (needs_allocator)
         backend.selectFallbackForCodepoint(codepoint, path_storage, gpa) catch return null
     else

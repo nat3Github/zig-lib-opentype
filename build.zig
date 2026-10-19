@@ -140,7 +140,7 @@ pub fn build(b: *std.Build) void {
             // module won't have it — skip rather than error so `zig build
             // test` still works for a downstream consumer who fetched a
             // release instead of cloning the source tree.
-            b.build_root.handle.access(b.graph.io, path, .{}) catch continue;
+            b.root.access(b.graph.io, path, .{}) catch continue;
             const external_test = b.addTest(.{
                 .root_module = b.createModule(.{
                     .root_source_file = b.path(path),

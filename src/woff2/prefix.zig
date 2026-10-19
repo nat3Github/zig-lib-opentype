@@ -751,4 +751,3 @@ pub const cmd_lut: [704]CmdLutElement = [_]CmdLutElement{
     .{ .insert_len_extra_bits = 0x18, .copy_len_extra_bits = 0x0a, .distance_code = -1, .context = 0x03, .insert_len_offset = 0x5842, .copy_len_offset = 0x0446 },
     .{ .insert_len_extra_bits = 0x18, .copy_len_extra_bits = 0x18, .distance_code = -1, .context = 0x03, .insert_len_offset = 0x5842, .copy_len_offset = 0x0846 },
 };
-

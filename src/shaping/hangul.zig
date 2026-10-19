@@ -191,12 +191,12 @@ pub fn preprocessHangul(font: parsing.Font, buffer: *Buffer, cmap: ?Cmap) !void 
                     }
                 }
 
-                buffer.curPtr(0).hangul_feature = @intFromEnum(HangulJmo.ljmo);
+                buffer.curPtr(0).hangul_feature = @backingInt(HangulJmo.ljmo);
                 try buffer.nextGlyph();
-                buffer.curPtr(0).hangul_feature = @intFromEnum(HangulJmo.vjmo);
+                buffer.curPtr(0).hangul_feature = @backingInt(HangulJmo.vjmo);
                 try buffer.nextGlyph();
                 if (t != 0) {
-                    buffer.curPtr(0).hangul_feature = @intFromEnum(HangulJmo.tjmo);
+                    buffer.curPtr(0).hangul_feature = @backingInt(HangulJmo.tjmo);
                     try buffer.nextGlyph();
                     end = start + 3;
                 } else {
@@ -241,11 +241,11 @@ pub fn preprocessHangul(font: parsing.Font, buffer: *Buffer, cmap: ?Cmap) !void 
                     end = start + s_len;
                     var i = start;
                     const out = buffer.outItems();
-                    out[i].hangul_feature = @intFromEnum(HangulJmo.ljmo);
+                    out[i].hangul_feature = @backingInt(HangulJmo.ljmo);
                     i += 1;
-                    out[i].hangul_feature = @intFromEnum(HangulJmo.vjmo);
+                    out[i].hangul_feature = @backingInt(HangulJmo.vjmo);
                     i += 1;
-                    if (i < end) out[i].hangul_feature = @intFromEnum(HangulJmo.tjmo);
+                    if (i < end) out[i].hangul_feature = @backingInt(HangulJmo.tjmo);
 
                     buffer.mergeOutGraphemeClusters(start, end);
                     continue;

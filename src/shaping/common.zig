@@ -79,7 +79,7 @@ pub const GlyphInfo = struct {
     /// Arabic complex shaper: which positional-form feature (isol/fina/...,
     /// see `ArabicAction`) `arabicJoining` assigned this glyph, defaulting
     /// to `.none` (no positional substitution) for non-joining glyphs.
-    arabic_shaping_action: u8 = @intFromEnum(ArabicAction.none),
+    arabic_shaping_action: u8 = @backingInt(ArabicAction.none),
     /// Indic complex shaper: category/position/syllable-id `setIndicProperties`/
     /// `findSyllables` assign per glyph before `reorderIndicSyllable`
     /// consumes them - see that section's doc comment. Also reused verbatim

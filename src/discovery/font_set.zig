@@ -79,7 +79,7 @@ pub const Face = struct {
             .italic => " Italic",
             .oblique => " Oblique",
         };
-        return std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ self.familyName(), bold, style }) catch "";
+        return allocator.print("{s}{s}{s}", .{ self.familyName(), bold, style }) catch "";
     }
 
     fn properties(self: *const Face) discovery.Properties {

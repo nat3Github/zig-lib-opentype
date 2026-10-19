@@ -78,7 +78,7 @@ pub const BidiClass = enum {
     pub fn of(codepoint: u21) BidiClass {
         const class = packedLookup(&tables.bidi_class_ranges, codepoint);
         if (class == no_class) return .l;
-        return @enumFromInt(class);
+        return @fromBackingInt(@intCast(class));
     }
 };
 
@@ -801,7 +801,7 @@ pub const GraphemeClusterBreak = enum {
     pub fn of(codepoint: u21) GraphemeClusterBreak {
         const class = packedLookup(&tables.grapheme_cluster_break_ranges, codepoint);
         if (class == no_class) return .other;
-        return @enumFromInt(class);
+        return @fromBackingInt(@intCast(class));
     }
 };
 
@@ -1555,7 +1555,7 @@ pub const LineBreakClass = enum {
     pub fn of(codepoint: u21) LineBreakClass {
         const class = packedLookup(&tables.line_break_class_ranges, codepoint);
         if (class == no_class) return .xx;
-        return @enumFromInt(class);
+        return @fromBackingInt(@intCast(class));
     }
 };
 
@@ -1739,8 +1739,8 @@ const line_break_state_hlhyba: u8 = tables.line_break_state_sot + 7;
 // below — a QU predecessor must not let the LB19a East-Asian-width
 // recompute clobber this, e.g. Pf&QU immediately followed by EX.
 fn isLb13UnconditionalClass(class: u8) bool {
-    return class == @intFromEnum(LineBreakClass.cl) or class == @intFromEnum(LineBreakClass.cp) or
-        class == @intFromEnum(LineBreakClass.ex) or class == @intFromEnum(LineBreakClass.sy);
+    return class == @backingInt(LineBreakClass.cl) or class == @backingInt(LineBreakClass.cp) or
+        class == @backingInt(LineBreakClass.ex) or class == @backingInt(LineBreakClass.sy);
 }
 
 // QUSP (QU followed by a run of spaces) sticky state — same layout as above,
@@ -1817,8 +1817,8 @@ fn isLb15bFollowClass(class: LineBreakClass) bool {
 // purpose of line-breaking (CSS Text Module Level 3). HL (Hebrew letter)
 // is deliberately excluded — the spec's list is NU/AL/SA only.
 fn isBreakAllLetterClass(class: u8) bool {
-    return class == @intFromEnum(LineBreakClass.al) or class == @intFromEnum(LineBreakClass.nu) or
-        class == @intFromEnum(LineBreakClass.sa);
+    return class == @backingInt(LineBreakClass.al) or class == @backingInt(LineBreakClass.nu) or
+        class == @backingInt(LineBreakClass.sa);
 }
 
 // word-break: keep-all suppresses implicit break opportunities between
@@ -1827,8 +1827,8 @@ fn isBreakAllLetterClass(class: u8) bool {
 // Myanmar words — matching the spec's carve-out that those stay permitted
 // under keep-all.
 fn isKeepAllClass(class: u8) bool {
-    return class == @intFromEnum(LineBreakClass.nu) or class == @intFromEnum(LineBreakClass.al) or
-        class == @intFromEnum(LineBreakClass.ai) or class == @intFromEnum(LineBreakClass.id);
+    return class == @backingInt(LineBreakClass.nu) or class == @backingInt(LineBreakClass.al) or
+        class == @backingInt(LineBreakClass.ai) or class == @backingInt(LineBreakClass.id);
 }
 
 const line_break_cjk_hyphen_wave_dash: u21 = 0x301C;
@@ -1856,19 +1856,19 @@ fn tailoredLineBreakAllowed(strictness: LineBreakStrictness, text: []const u21, 
     if (strictness != .loose) return false;
 
     const prev_class_valid = prev_state < tables.line_break_col_eot;
-    const class_at = @intFromEnum(LineBreakClass.of(at));
+    const class_at = @backingInt(LineBreakClass.of(at));
 
-    if (class_at == @intFromEnum(LineBreakClass.cj)) return true; // break before CJ (small kana etc.)
-    if (prev_class_valid and prev_state == @intFromEnum(LineBreakClass.cj)) return true; // break after CJ
-    if (prev_class_valid and prev_state == @intFromEnum(LineBreakClass.in) and
-        class_at == @intFromEnum(LineBreakClass.in)) return true; // break within inseparable-character runs
+    if (class_at == @backingInt(LineBreakClass.cj)) return true; // break before CJ (small kana etc.)
+    if (prev_class_valid and prev_state == @backingInt(LineBreakClass.cj)) return true; // break after CJ
+    if (prev_class_valid and prev_state == @backingInt(LineBreakClass.in) and
+        class_at == @backingInt(LineBreakClass.in)) return true; // break within inseparable-character runs
     for (line_break_centered_punctuation) |cp| {
         if (at == cp) return true;
     }
-    if (prev_class_valid and prev_state == @intFromEnum(LineBreakClass.pr)) return true; // break after prefix
-    if (class_at == @intFromEnum(LineBreakClass.po)) return true; // break before suffix
+    if (prev_class_valid and prev_state == @backingInt(LineBreakClass.pr)) return true; // break after prefix
+    if (class_at == @backingInt(LineBreakClass.po)) return true; // break before suffix
     if ((at == line_break_narrow_hyphen or at == line_break_narrow_en_dash) and
-        prev_class_valid and prev_state == @intFromEnum(LineBreakClass.id)) return true;
+        prev_class_valid and prev_state == @backingInt(LineBreakClass.id)) return true;
 
     return false;
 }
@@ -1896,10 +1896,10 @@ pub const LineBreakIterator = struct {
             return null;
         }
         while (self.pos < self.text.len) {
-            const raw_class: u8 = @intFromEnum(LineBreakClass.of(self.text[self.pos]));
+            const raw_class: u8 = @backingInt(LineBreakClass.of(self.text[self.pos]));
             var class: u8 = raw_class;
             if (self.word_break == .break_all and isBreakAllLetterClass(class)) {
-                class = @intFromEnum(LineBreakClass.id);
+                class = @backingInt(LineBreakClass.id);
             }
             const val = tables.line_break_pair_table[self.state][class];
             var is_mandatory = val & tables.line_break_mandatory_break_bit != 0;
@@ -1928,9 +1928,9 @@ pub const LineBreakIterator = struct {
             // so "ZW QU" with no intervening space is still prev_state ==
             // plain ZW, not ZWSP.
             const prev_is_zwsp = prev_state == tables.line_break_state_sot + 1 or
-                prev_state == @intFromEnum(LineBreakClass.zw);
+                prev_state == @backingInt(LineBreakClass.zw);
             const prev_is_opsp = prev_state == tables.line_break_state_sot + 2 or
-                prev_state == @intFromEnum(LineBreakClass.op);
+                prev_state == @backingInt(LineBreakClass.op);
 
             if (table_says_mandatory or prev_is_zwsp or prev_is_opsp or isLb13UnconditionalClass(class)) {
                 // leave table's decision untouched
@@ -1943,7 +1943,7 @@ pub const LineBreakIterator = struct {
                 // prev==QU branches below.
                 is_break = false;
                 is_mandatory = false;
-            } else if (class == @intFromEnum(LineBreakClass.qu)) { // LB15b/LB18/LB19/LB19a: boundary before a QU
+            } else if (class == @backingInt(LineBreakClass.qu)) { // LB15b/LB18/LB19/LB19a: boundary before a QU
                 // A literal preceding SP, or a SP-run whose origin traces
                 // to QU/CL/CP/B2 (QUSP already excludes the Pi-origin case,
                 // short-circuited above; CLSP/CPSP/B2SP have no rule below
@@ -1969,7 +1969,7 @@ pub const LineBreakIterator = struct {
                     is_break = prev_sp_like;
                 }
                 is_mandatory = false;
-            } else if (prev_state == @intFromEnum(LineBreakClass.qu)) { // LB19/LB19a: boundary immediately after QU, no space
+            } else if (prev_state == @backingInt(LineBreakClass.qu)) { // LB19/LB19a: boundary immediately after QU, no space
                 const q = self.text[boundary_index - 1];
                 if (isFinalPunctuation(q)) { // Pf&QU: LB19a symmetric East-Asian check
                     is_break = boundary_index >= 2 and isEastAsianWide(self.text[boundary_index - 2]) and
@@ -1978,7 +1978,7 @@ pub const LineBreakIterator = struct {
                     is_break = false;
                 }
                 is_mandatory = false;
-            } else if (prev_is_qusp and class == @intFromEnum(LineBreakClass.op)) {
+            } else if (prev_is_qusp and class == @backingInt(LineBreakClass.op)) {
                 // Undo the base (15.0) table's "QU SP* × OP" persistence
                 // (old LB15) for a non-Pi-origin run: 16.0 restricts that
                 // no-break-through-spaces behavior to Pi&QU only (LB15a,
@@ -1988,7 +1988,7 @@ pub const LineBreakIterator = struct {
                 // behavior (untouched here).
                 is_break = true;
                 is_mandatory = false;
-            } else if (class == @intFromEnum(LineBreakClass.is) and prev_state == @intFromEnum(LineBreakClass.sp) and
+            } else if (class == @backingInt(LineBreakClass.is) and prev_state == @backingInt(LineBreakClass.sp) and
                 boundary_index + 1 < self.text.len and lb1ResolveForLb25(self.text[boundary_index + 1]) == .nu)
             {
                 // LB13's unconditional "× IS" (line 115 in gen_tables.py,
@@ -2005,18 +2005,18 @@ pub const LineBreakIterator = struct {
                 // predecessor isn't SP so this branch doesn't fire at all).
                 is_break = true;
                 is_mandatory = false;
-            } else if ((prev_state == @intFromEnum(LineBreakClass.al) or prev_state == @intFromEnum(LineBreakClass.hl) or
-                prev_state == @intFromEnum(LineBreakClass.nu)) and class == @intFromEnum(LineBreakClass.op))
+            } else if ((prev_state == @backingInt(LineBreakClass.al) or prev_state == @backingInt(LineBreakClass.hl) or
+                prev_state == @backingInt(LineBreakClass.nu)) and class == @backingInt(LineBreakClass.op))
             { // LB30
                 is_break = isEastAsianWide(self.text[boundary_index]);
                 is_mandatory = false;
-            } else if (prev_state == @intFromEnum(LineBreakClass.cp) and
-                (class == @intFromEnum(LineBreakClass.al) or class == @intFromEnum(LineBreakClass.hl) or class == @intFromEnum(LineBreakClass.nu)))
+            } else if (prev_state == @backingInt(LineBreakClass.cp) and
+                (class == @backingInt(LineBreakClass.al) or class == @backingInt(LineBreakClass.hl) or class == @backingInt(LineBreakClass.nu)))
             { // LB30
                 is_break = boundary_index > 0 and isEastAsianWide(self.text[boundary_index - 1]);
                 is_mandatory = false;
             } else if (boundary_index > 0 and prev_state < tables.line_break_col_eot and
-                isLb25TablePair(@enumFromInt(prev_state), LineBreakClass.of(self.text[boundary_index])))
+                isLb25TablePair(@fromBackingInt(@intCast(prev_state)), LineBreakClass.of(self.text[boundary_index])))
             { // LB25
                 is_break = !lb25Prohibited(self.text, boundary_index);
                 is_mandatory = false;
@@ -2025,10 +2025,10 @@ pub const LineBreakIterator = struct {
             { // LB20a
                 is_break = false;
                 is_mandatory = false;
-            } else if (prev_state == line_break_state_hlhyba and class == @intFromEnum(LineBreakClass.hl)) { // LB21a
+            } else if (prev_state == line_break_state_hlhyba and class == @backingInt(LineBreakClass.hl)) { // LB21a
                 is_break = true;
                 is_mandatory = false;
-            } else if (class == @intFromEnum(LineBreakClass.em) and boundary_index > 0 and
+            } else if (class == @backingInt(LineBreakClass.em) and boundary_index > 0 and
                 isExtendedPictographicUnassigned(self.text[boundary_index - 1]))
             { // LB30b extension
                 is_break = false;
@@ -2055,7 +2055,7 @@ pub const LineBreakIterator = struct {
             // Text Module's explicit carve-out (dictionary word breaks
             // inside these scripts stay permitted there).
             if (!is_break and !is_mandatory and boundary_index > 0 and
-                raw_class == @intFromEnum(LineBreakClass.sa) and
+                raw_class == @backingInt(LineBreakClass.sa) and
                 LineBreakClass.of(self.text[boundary_index - 1]) == .sa)
             {
                 if (dictionaryScriptOf(self.text[boundary_index])) |script| {
@@ -2068,7 +2068,7 @@ pub const LineBreakIterator = struct {
             is_break = is_break and (!self.prev_was_zwj or is_mandatory);
 
             self.state = val & ~(tables.line_break_allowed_break_bit | tables.line_break_mandatory_break_bit);
-            self.prev_was_zwj = class == @intFromEnum(LineBreakClass.zwj);
+            self.prev_was_zwj = class == @backingInt(LineBreakClass.zwj);
             self.pos += 1;
 
             if (is_break) {
@@ -2241,9 +2241,9 @@ pub const ArabicJoiningType = enum(u8) {
 /// General_Category Mn/Me/Cf (combining marks, format controls — invisible
 /// to joining), else `.non_joining` — mirrors hb's `get_joining_type`.
 pub fn arabicJoiningType(codepoint: u21) ArabicJoiningType {
-    if (codepoint <= 0xFFFF) return @enumFromInt(tables.arabic_joining_bmp_blocks[@as(usize, tables.arabic_joining_bmp_index[codepoint >> 5]) * 32 + (codepoint & 31)]);
+    if (codepoint <= 0xFFFF) return @fromBackingInt(@intCast(tables.arabic_joining_bmp_blocks[@as(usize, tables.arabic_joining_bmp_index[codepoint >> 5]) * 32 + (codepoint & 31)]));
     const joining_type = packedLookup(&tables.arabic_joining_ranges, codepoint);
-    if (joining_type != no_class) return @enumFromInt(joining_type);
+    if (joining_type != no_class) return @fromBackingInt(@intCast(joining_type));
     if (packedContains(&tables.arabic_transparent_ranges, codepoint)) return .transparent;
     return .non_joining;
 }

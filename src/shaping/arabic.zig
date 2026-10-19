@@ -79,30 +79,30 @@ fn arabicJoining(buffer: *Buffer) void {
     for (buffer.context.preSlice()) |codepoint| {
         const jt = unicode.arabicJoiningType(codepoint);
         if (jt == .transparent) continue;
-        state = arabic_state_table[state][@intFromEnum(jt)].next_state;
+        state = arabic_state_table[state][@backingInt(jt)].next_state;
         break;
     }
     for (buffer.info.items, 0..) |*info, i| {
         const jt = unicode.arabicJoiningType(@intCast(info.codepoint));
         if (jt == .transparent) {
-            info.arabic_shaping_action = @intFromEnum(ArabicAction.none);
+            info.arabic_shaping_action = @backingInt(ArabicAction.none);
             continue;
         }
 
-        const entry = arabic_state_table[state][@intFromEnum(jt)];
+        const entry = arabic_state_table[state][@backingInt(jt)];
         if (entry.prev_action != .none and prev != null) {
-            buffer.info.items[prev.?].arabic_shaping_action = @intFromEnum(entry.prev_action);
+            buffer.info.items[prev.?].arabic_shaping_action = @backingInt(entry.prev_action);
         }
-        info.arabic_shaping_action = @intFromEnum(entry.curr_action);
+        info.arabic_shaping_action = @backingInt(entry.curr_action);
         prev = i;
         state = entry.next_state;
     }
     for (buffer.context.postSlice()) |codepoint| {
         const jt = unicode.arabicJoiningType(codepoint);
         if (jt == .transparent) continue;
-        const entry = arabic_state_table[state][@intFromEnum(jt)];
+        const entry = arabic_state_table[state][@backingInt(jt)];
         if (entry.prev_action != .none and prev != null) {
-            buffer.info.items[prev.?].arabic_shaping_action = @intFromEnum(entry.prev_action);
+            buffer.info.items[prev.?].arabic_shaping_action = @backingInt(entry.prev_action);
         }
         break;
     }
@@ -170,13 +170,13 @@ pub fn recordStch(buffer: *Buffer, map: Map) void {
     for (buffer.info.items) |*info| {
         if (!info.is_multiplied) continue;
         const action: ArabicAction = if (info.lig_comp % 2 == 1) .stch_repeating else .stch_fixed;
-        info.arabic_shaping_action = @intFromEnum(action);
+        info.arabic_shaping_action = @backingInt(action);
     }
 }
 
 fn isStch(info: GlyphInfo) bool {
-    return info.arabic_shaping_action == @intFromEnum(ArabicAction.stch_fixed) or
-        info.arabic_shaping_action == @intFromEnum(ArabicAction.stch_repeating);
+    return info.arabic_shaping_action == @backingInt(ArabicAction.stch_fixed) or
+        info.arabic_shaping_action == @backingInt(ArabicAction.stch_repeating);
 }
 
 /// hb's per-stretch glyph cap (`STCH_MAX_GLYPHS`).
@@ -224,7 +224,7 @@ pub fn applyStch(buffer: *Buffer, rtl: bool, metrics: *const apply_mod.Horizonta
             while (i > 0 and isStch(info[i - 1])) {
                 i -= 1;
                 const width = metrics.advance(info[i].codepoint);
-                if (info[i].arabic_shaping_action == @intFromEnum(ArabicAction.stch_fixed)) {
+                if (info[i].arabic_shaping_action == @backingInt(ArabicAction.stch_fixed)) {
                     w_fixed += width;
                     n_fixed += 1;
                 } else {
@@ -275,7 +275,7 @@ pub fn applyStch(buffer: *Buffer, rtl: bool, metrics: *const apply_mod.Horizonta
             var k = end;
             while (k > start) : (k -= 1) {
                 const width = metrics.advance(info[k - 1].codepoint);
-                const repeat: usize = if (info[k - 1].arabic_shaping_action == @intFromEnum(ArabicAction.stch_repeating)) 1 + @as(usize, @intCast(n_copies)) else 1;
+                const repeat: usize = if (info[k - 1].arabic_shaping_action == @backingInt(ArabicAction.stch_repeating)) 1 + @as(usize, @intCast(n_copies)) else 1;
                 pos[k - 1].x_advance = 0;
                 for (0..repeat) |n| {
                     if (rtl) {

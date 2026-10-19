@@ -96,7 +96,7 @@ pub fn brotliBuildCodeLengthsHuffmanTable(table: []HuffmanCode, code_lengths: []
     {
         return false;
     }
-    var actual_count = [_]u16{0} ** (BROTLI_HUFFMAN_MAX_CODE_LENGTH_CODE_LENGTH + 1);
+    var actual_count: [BROTLI_HUFFMAN_MAX_CODE_LENGTH_CODE_LENGTH + 1]u16 = @splat(0);
     for (code_lengths[0..sorted.len]) |code_length| {
         const idx: usize = code_length;
         if (idx >= actual_count.len) return false;
@@ -378,12 +378,12 @@ pub fn brotliBuildSimpleHuffmanTable(table: []HuffmanCode, root_bits: i32, val: 
 
 test "BrotliBuildSimpleHuffmanTable and BrotliBuildCodeLengthsHuffmanTable reject malformed inputs" {
     var table: [8]HuffmanCode = @splat(HuffmanCode{});
-    const values = [_]u16{0} ** 4;
+    const values: [4]u16 = @splat(0);
     try std.testing.expectEqual(@as(u32, 0), brotliBuildSimpleHuffmanTable(&table, 3, &values, 5));
     try std.testing.expectEqual(@as(u32, 0), brotliBuildSimpleHuffmanTable(table[0..4], 3, &values, 4));
 
-    const code_lengths = [_]u8{0} ** 18;
-    const count = [_]u16{0} ** 6;
+    const code_lengths: [18]u8 = @splat(0);
+    const count: [6]u16 = @splat(0);
     try std.testing.expect(!brotliBuildCodeLengthsHuffmanTable(&table, &code_lengths, &count));
 }
 
@@ -416,9 +416,9 @@ test "replicateValue rejects extent past table" {
 test "nextTableBitSize rejects short count" {
     // The scan runs len up to BROTLI_HUFFMAN_MAX_CODE_LENGTH, past whatever
     // the caller's max_length was, so count can run out underneath it.
-    const short = [_]u16{0} ** 10;
+    const short: [10]u16 = @splat(0);
     try std.testing.expectEqual(@as(?i32, null), nextTableBitSize(&short, 9, 8));
-    const full = [_]u16{0} ** (BROTLI_HUFFMAN_MAX_CODE_LENGTH + 1);
+    const full: [BROTLI_HUFFMAN_MAX_CODE_LENGTH + 1]u16 = @splat(0);
     try std.testing.expect(nextTableBitSize(&full, 9, 8) != null);
 }
 
@@ -432,8 +432,8 @@ test "symbolListValue rejects out of range index" {
 
 test "code lengths table rejects undersized slices" {
     var table: [32]HuffmanCode = @splat(HuffmanCode{});
-    const code_lengths = [_]u8{0} ** 18;
-    const count = [_]u16{0} ** 6;
+    const code_lengths: [18]u8 = @splat(0);
+    const count: [6]u16 = @splat(0);
     // table shorter than 1 << BROTLI_HUFFMAN_MAX_CODE_LENGTH_CODE_LENGTH
     try std.testing.expect(!brotliBuildCodeLengthsHuffmanTable(table[0..31], &code_lengths, &count));
     // fewer than 18 code lengths
@@ -444,22 +444,22 @@ test "code lengths table rejects undersized slices" {
 
 test "code lengths table rejects out of range code length" {
     var table: [32]HuffmanCode = @splat(HuffmanCode{});
-    var code_lengths = [_]u8{0} ** 18;
+    var code_lengths: [18]u8 = @splat(0);
     // 6 is past the end of the length histogram; without this check the sort
     // below would index `offset` out of bounds.
     code_lengths[3] = BROTLI_HUFFMAN_MAX_CODE_LENGTH_CODE_LENGTH + 1;
-    const count = [_]u16{0} ** 6;
+    const count: [6]u16 = @splat(0);
     try std.testing.expect(!brotliBuildCodeLengthsHuffmanTable(&table, &code_lengths, &count));
 }
 
 test "code lengths table rejects histogram mismatch" {
     var table: [32]HuffmanCode = @splat(HuffmanCode{});
-    var code_lengths = [_]u8{0} ** 18;
+    var code_lengths: [18]u8 = @splat(0);
     code_lengths[0] = 1;
     code_lengths[1] = 1;
     // The true histogram is count[1] == 2; claiming anything else would send
     // the sort loop outside `sorted`.
-    var count = [_]u16{0} ** 6;
+    var count: [6]u16 = @splat(0);
     count[1] = 3;
     try std.testing.expect(!brotliBuildCodeLengthsHuffmanTable(&table, &code_lengths, &count));
     count[1] = 2;
@@ -609,7 +609,7 @@ test "build huffman table rejects second level offset past u16" {
 
 test "simple table rejects bad root bits and symbol count" {
     var table: [8]HuffmanCode = @splat(HuffmanCode{});
-    const val = [_]u16{0} ** 4;
+    const val: [4]u16 = @splat(0);
     try std.testing.expectEqual(@as(u32, 0), brotliBuildSimpleHuffmanTable(&table, 0, &val, 0));
     try std.testing.expectEqual(@as(u32, 0), brotliBuildSimpleHuffmanTable(&table, -1, &val, 0));
     try std.testing.expectEqual(@as(u32, 0), brotliBuildSimpleHuffmanTable(&table, 32, &val, 0));
@@ -621,7 +621,7 @@ test "simple table rejects bad root bits and symbol count" {
 
 test "simple table rejects short val and table" {
     var table: [8]HuffmanCode = @splat(HuffmanCode{});
-    const val = [_]u16{0} ** 4;
+    const val: [4]u16 = @splat(0);
     try std.testing.expectEqual(@as(u32, 0), brotliBuildSimpleHuffmanTable(&table, 3, val[0..3], 4));
     try std.testing.expectEqual(@as(u32, 0), brotliBuildSimpleHuffmanTable(&table, 3, val[0..1], 1));
     try std.testing.expectEqual(@as(u32, 0), brotliBuildSimpleHuffmanTable(table[0..7], 3, &val, 4));

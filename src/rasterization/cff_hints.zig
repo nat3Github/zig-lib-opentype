@@ -61,7 +61,7 @@ pub const HintMask = struct {
     is_new: bool = false,
     bit_count: usize = 0,
     byte_count: usize = 0,
-    mask: [(max_hints + 7) / 8]u8 = [_]u8{0} ** ((max_hints + 7) / 8),
+    mask: [(max_hints + 7) / 8]u8 = @splat(0),
 
     fn setCounts(self: *HintMask, bit_count: usize) error{TooManyHints}!void {
         if (bit_count > max_hints) return error.TooManyHints;

@@ -68,5 +68,5 @@ test "generated context table: spot-check against vendor/brotli-decompressor/src
     try std.testing.expectEqual(@as(u8, 63), context.context_lookup[1][255]);
     // CONTEXT_SIGNED table ends in 7 (last entry, byte 255 second-last-byte row).
     try std.testing.expectEqual(@as(u8, 7), context.context_lookup[3][511]);
-    try std.testing.expectEqual(4, @typeInfo(context.ContextType).@"enum".fields.len);
+    try std.testing.expectEqual(4, @typeInfo(context.ContextType).@"enum".field_names.len);
 }

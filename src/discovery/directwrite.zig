@@ -353,7 +353,7 @@ fn copyFilePath(font_face: *c.IDWriteFontFace, buf: []u8) ?[]const u8 {
     var file_count: u32 = 0;
     if (font_face.vtable.GetFiles(font_face, &file_count, null) != c.S_OK or file_count == 0) return null;
 
-    var files: [4]?*c.IDWriteFontFile = .{null} ** 4;
+    var files: [4]?*c.IDWriteFontFile = @splat(null);
     if (file_count > files.len) file_count = files.len;
     if (font_face.vtable.GetFiles(font_face, &file_count, &files) != c.S_OK) return null;
     defer for (files[0..file_count]) |f| {
