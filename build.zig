@@ -65,6 +65,12 @@ pub fn build(b: *std.Build) void {
         "Enable WOFF2 font decoding (ports a Brotli decoder + FreeType's woff2 transform tables; adds dictionary/prefix table size to the binary)",
     ) orelse false;
 
+    const enable_word_dictionaries = b.option(
+        bool,
+        "word-dictionaries",
+        "Embed the Thai/Lao/Khmer/Burmese word dictionaries (~1.77 MB) as unicode.WordDictionaries.embedded, the default for line breaking. Off: callers supply their own or get plain UAX #14 (breaks only at spaces/punctuation in those scripts)",
+    ) orelse true;
+
     const discovery_options = b.addOptions();
     discovery_options.addOption(bool, "font_fallback", enable_font_fallback);
     discovery_options.addOption(bool, "fontconfig", enable_fontconfig);
@@ -73,6 +79,7 @@ pub fn build(b: *std.Build) void {
     discovery_options.addOption(bool, "android", enable_android);
     discovery_options.addOption(bool, "manifest", enable_manifest);
     discovery_options.addOption(bool, "woff2", enable_woff2);
+    discovery_options.addOption(bool, "word_dictionaries", enable_word_dictionaries);
 
     const mod = b.addModule("opentype", .{
         .root_source_file = b.path("src/root.zig"),

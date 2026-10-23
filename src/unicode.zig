@@ -1,6 +1,7 @@
 // Derived from HarfBuzz (Old MIT), unicode-linebreak (Apache-2.0) and ICU4X (Unicode-3.0); see THIRD_PARTY_LICENSES.
 const std = @import("std");
 const tables = @import("unicode/tables.zig");
+const build_options = @import("build_options");
 
 // `std.mem.sort` (WikiSort) monomorphizes to ~15KiB per (T, lessThan) pair
 // and is tuned for large arrays; every call site here sorts short-lived
@@ -1389,19 +1390,32 @@ const TrieIterator = struct {
 
 pub const DictionaryScript = enum { thai, lao, khmer, myanmar };
 
-const thai_trie_bytes = @embedFile("unicode/dict/thaidict.bin");
-const lao_trie_bytes = @embedFile("unicode/dict/laodict.bin");
-const khmer_trie_bytes = @embedFile("unicode/dict/khmerdict.bin");
-const myanmar_trie_bytes = @embedFile("unicode/dict/burmesedict.bin");
+/// Word dictionaries for UAX #14 SA segmentation, one ICU4C UCharsTrie
+/// (little-endian u16) per script. A missing script falls back to plain
+/// UAX #14: no breaks inside the run, only at spaces and punctuation.
+pub const WordDictionaries = struct {
+    thai: ?[]const u8 = null,
+    lao: ?[]const u8 = null,
+    khmer: ?[]const u8 = null,
+    myanmar: ?[]const u8 = null,
 
-fn dictionaryTrieBytes(script: DictionaryScript) []const u8 {
-    return switch (script) {
-        .thai => thai_trie_bytes,
-        .lao => lao_trie_bytes,
-        .khmer => khmer_trie_bytes,
-        .myanmar => myanmar_trie_bytes,
-    };
-}
+    /// The icu4x-derived set compiled in by `-Dword-dictionaries` (~1.77 MB), else empty.
+    pub const embedded: WordDictionaries = if (build_options.word_dictionaries) .{
+        .thai = @embedFile("unicode/dict/thaidict.bin"),
+        .lao = @embedFile("unicode/dict/laodict.bin"),
+        .khmer = @embedFile("unicode/dict/khmerdict.bin"),
+        .myanmar = @embedFile("unicode/dict/burmesedict.bin"),
+    } else .{};
+
+    pub fn forScript(self: WordDictionaries, script: DictionaryScript) ?[]const u8 {
+        return switch (script) {
+            .thai => self.thai,
+            .lao => self.lao,
+            .khmer => self.khmer,
+            .myanmar => self.myanmar,
+        };
+    }
+};
 
 // Unicode block ranges for the four dictionary-segmented scripts —
 // deliberately not a general Script-property table (this codebase doesn't
@@ -1432,8 +1446,8 @@ pub const DictionaryBreakIterator = struct {
     text: []const u21,
     pos: usize = 0,
 
-    pub fn init(script: DictionaryScript, text: []const u21) DictionaryBreakIterator {
-        return .{ .trie_bytes = dictionaryTrieBytes(script), .text = text };
+    pub fn init(trie_bytes: []const u8, text: []const u21) DictionaryBreakIterator {
+        return .{ .trie_bytes = trie_bytes, .text = text };
     }
 
     // Returns the next word-break position (a codepoint index into `text`),
@@ -1495,10 +1509,10 @@ fn dictionaryRunEnd(text: []const u21, i: usize, script: DictionaryScript) usize
 // is re-walked from its start every time) — consistent with this file's
 // existing per-boundary local-scan style (e.g. numberRunEndsAt); revisit
 // only if profiling shows this matters for very long CJK/SEA-script runs.
-fn isDictionaryWordBoundary(text: []const u21, i: usize, script: DictionaryScript) bool {
+fn isDictionaryWordBoundary(text: []const u21, i: usize, script: DictionaryScript, trie_bytes: []const u8) bool {
     const start = dictionaryRunStart(text, i, script);
     const end = dictionaryRunEnd(text, i, script);
-    var iter = DictionaryBreakIterator.init(script, text[start..end]);
+    var iter = DictionaryBreakIterator.init(trie_bytes, text[start..end]);
     while (iter.next()) |brk| {
         const abs = start + brk;
         if (abs == i) return true;
@@ -1884,6 +1898,7 @@ pub const LineBreakIterator = struct {
     strictness: LineBreakStrictness = .strict,
     /// CSS `word-break` mode. Default `.normal` is a no-op.
     word_break: WordBreakMode = .normal,
+    word_dictionaries: WordDictionaries = .embedded,
 
     pub fn init(text: []const u21) LineBreakIterator {
         return .{ .text = text };
@@ -2060,7 +2075,8 @@ pub const LineBreakIterator = struct {
             {
                 if (dictionaryScriptOf(self.text[boundary_index])) |script| {
                     if (dictionaryScriptOf(self.text[boundary_index - 1]) == script) {
-                        is_break = isDictionaryWordBoundary(self.text, boundary_index, script);
+                        if (self.word_dictionaries.forScript(script)) |trie_bytes|
+                            is_break = isDictionaryWordBoundary(self.text, boundary_index, script, trie_bytes);
                     }
                 }
             }

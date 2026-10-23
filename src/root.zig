@@ -66,6 +66,7 @@ test {
 
 pub const LineBreakStrictness = unicode.LineBreakStrictness;
 pub const WordBreakMode = unicode.WordBreakMode;
+pub const WordDictionaries = unicode.WordDictionaries;
 
 // UTF-8-byte-offset wrappers over `unicode.LineBreakIterator`, which only
 // speaks codepoint indices. `scratch` backs the codepoint buffer the
@@ -77,6 +78,7 @@ fn eachLineBreakOpportunity(
     limit_byte: usize,
     strictness: LineBreakStrictness,
     word_break: WordBreakMode,
+    word_dictionaries: WordDictionaries,
     context: anytype,
     comptime each: fn (@TypeOf(context), usize) bool,
 ) void {
@@ -100,6 +102,7 @@ fn eachLineBreakOpportunity(
     var it = unicode.LineBreakIterator.init(codepoints.items);
     it.strictness = strictness;
     it.word_break = word_break;
+    it.word_dictionaries = word_dictionaries;
     while (it.next()) |b| {
         // Skip index 0 and the synthetic eot the iterator always emits at
         // the window edge -- when `limit_byte < txt.len` that "end of text"
@@ -111,9 +114,9 @@ fn eachLineBreakOpportunity(
 
 /// Last break opportunity at or before `limit_byte` (for soft-wrapping a
 /// line that overflowed the available width back to a word boundary).
-pub fn lastLineBreakOpportunity(scratch: std.mem.Allocator, txt: []const u8, limit_byte: usize, strictness: LineBreakStrictness, word_break: WordBreakMode) ?usize {
+pub fn lastLineBreakOpportunity(scratch: std.mem.Allocator, txt: []const u8, limit_byte: usize, strictness: LineBreakStrictness, word_break: WordBreakMode, word_dictionaries: WordDictionaries) ?usize {
     var best: ?usize = null;
-    eachLineBreakOpportunity(scratch, txt, limit_byte, strictness, word_break, &best, struct {
+    eachLineBreakOpportunity(scratch, txt, limit_byte, strictness, word_break, word_dictionaries, &best, struct {
         fn f(b: *?usize, off: usize) bool {
             b.* = off;
             return false;
@@ -125,10 +128,10 @@ pub fn lastLineBreakOpportunity(scratch: std.mem.Allocator, txt: []const u8, lim
 /// First break opportunity strictly after `after_byte`, or null. Used by
 /// `overflow-wrap: normal` to let an over-long word run to its next natural
 /// break instead of char-breaking it.
-pub fn nextLineBreakOpportunity(scratch: std.mem.Allocator, txt: []const u8, after_byte: usize, strictness: LineBreakStrictness, word_break: WordBreakMode) ?usize {
+pub fn nextLineBreakOpportunity(scratch: std.mem.Allocator, txt: []const u8, after_byte: usize, strictness: LineBreakStrictness, word_break: WordBreakMode, word_dictionaries: WordDictionaries) ?usize {
     const Ctx = struct { after: usize, found: ?usize = null };
     var ctx: Ctx = .{ .after = after_byte };
-    eachLineBreakOpportunity(scratch, txt, txt.len, strictness, word_break, &ctx, struct {
+    eachLineBreakOpportunity(scratch, txt, txt.len, strictness, word_break, word_dictionaries, &ctx, struct {
         fn f(c: *Ctx, off: usize) bool {
             if (off > c.after) {
                 c.found = off;

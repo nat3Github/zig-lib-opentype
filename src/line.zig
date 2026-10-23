@@ -189,6 +189,7 @@ pub const Align = enum {
 pub const Wrap = struct {
     strictness: root.LineBreakStrictness = .strict,
     word_break: root.WordBreakMode = .normal,
+    word_dictionaries: root.WordDictionaries = .embedded,
     /// `overflow-wrap: anywhere`: an over-long word breaks between
     /// characters instead of overflowing whole.
     anywhere: bool = true,
@@ -214,7 +215,7 @@ pub const Wrap = struct {
         }
         // `+ 1` decodes the codepoint at `hang_end`, so a break right at
         // `hang_end` isn't discarded as the window-edge eot.
-        const found = if (hang_end == text.len) text.len else root.lastLineBreakOpportunity(scratch, text, hang_end + 1, self.strictness, self.word_break);
+        const found = if (hang_end == text.len) text.len else root.lastLineBreakOpportunity(scratch, text, hang_end + 1, self.strictness, self.word_break, self.word_dictionaries);
         if (found) |end| {
             var ink_end = end - root.trailingHardBreakLen(text[0..end]);
             while (ink_end > 0 and text[ink_end - 1] == ' ') ink_end -= 1;
@@ -222,13 +223,13 @@ pub const Wrap = struct {
             return .{ .end = end, .ink_end = ink_end };
         }
         if (self.anywhere) return null;
-        const end = root.nextLineBreakOpportunity(scratch, text, fits, self.strictness, self.word_break) orelse text.len;
+        const end = root.nextLineBreakOpportunity(scratch, text, fits, self.strictness, self.word_break, self.word_dictionaries) orelse text.len;
         return .{ .end = end, .ink_end = end, .overflow = true };
     }
 
     /// The break opportunity before `end`, if one leaves the line non-empty.
     pub fn previous(self: Wrap, scratch: std.mem.Allocator, text: []const u8, end: usize) ?usize {
-        const prev = root.lastLineBreakOpportunity(scratch, text, end, self.strictness, self.word_break) orelse return null;
+        const prev = root.lastLineBreakOpportunity(scratch, text, end, self.strictness, self.word_break, self.word_dictionaries) orelse return null;
         if (prev == 0 or prev >= end) return null;
         return prev;
     }
