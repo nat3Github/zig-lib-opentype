@@ -1069,305 +1069,14 @@ pub fn backspaceStart(utf8: []const u8, end: usize) usize {
 
 // Dictionary-based word segmentation (Thai/Lao/Khmer/Myanmar): UAX #14
 // leaves the Complex Context (SA) class with no default break opportunities
-// (behaves like AL) and defers to "a more sophisticated approach... such as
-// dictionary lookup" for scripts that don't use spaces between words. No
-// harfbuzz/swash reference exists for this (neither shapes at the word
-// level), so per CLAUDE.md's guidance for no-vendor-reference algorithm
-// components, ported from icu4x's icu_collections::char16trie
-// (Char16Trie/Char16TrieIterator — a compact binary trie over UTF-16 code
-// units, ICU4C's UCharsTrie format) and icu_segmenter's
-// DictionaryBreakIterator (complex/dictionary.rs): a single greedy forward
-// walk tracking the longest dictionary-word prefix matched so far,
-// backtracking to it on a failed extension, gated on grapheme-cluster
-// boundaries so a match can't land mid-cluster.
-//
-// Trie data (unicode/dict/*.bin, one flat little-endian-u16 blob per
-// script) is extracted from icu4x's own baked dictionary data by
-// tools/dict_gen/ (a one-off Rust tool pinned to icu_segmenter 2.3.0, not
-// run by `zig build` — see that directory's doc comment for regeneration
-// instructions). The word lists themselves
-// originate from ICU's own `.brk` dictionary files, same Unicode-3.0
-// permissive license as icu4x's code — no separate data-licensing
-// question. Cross-checked against icu4x's own test vectors (see
-// test_dictionary_lao/khmer/myanmar in unicode_test.zig): byte-for-byte
-// match on all three scripts' known break positions from icu4x's
-// dictionary.rs test module.
-//
-// This port drops the wrapped integer payload from icu4x's `TrieResult`
-// (`FinalValue(i32)`/`Intermediate(i32)`) since the dictionary-break
-// algorithm only ever inspects which variant was returned, never the value
-// itself — the position-skip amounts (`skip_value`/`skip_node_value`,
-// needed to keep walking the trie correctly) are ported in full, only the
-// value *decode* arithmetic is dropped.
-
-fn trieGet(bytes: []const u8, pos: usize) ?u16 {
-    const byte_off = std.math.mul(usize, pos, 2) catch return null;
-    if (byte_off >= bytes.len or bytes.len - byte_off < 2) return null;
-    return std.mem.readInt(u16, bytes[byte_off..][0..2], .little);
-}
-
-const trie_max_branch_linear_sub_node_length: usize = 5;
-const trie_min_linear_match: u16 = 0x30;
-const trie_max_linear_match_length: u16 = 0x10;
-const trie_min_value_lead: u16 = trie_min_linear_match + trie_max_linear_match_length; // 0x40
-const trie_node_type_mask: u16 = trie_min_value_lead - 1; // 0x3f
-const trie_value_is_final: u16 = 0x8000;
-const trie_min_two_unit_value_lead: u16 = 0x4000;
-const trie_min_two_unit_node_value_lead: u16 = trie_min_value_lead + (256 << 6); // 0x4040
-const trie_three_unit_node_value_lead: u16 = 0x7fc0;
-const trie_three_unit_value_lead: u16 = 0x7fff;
-const trie_min_two_unit_delta_lead: u16 = 0xfc00;
-const trie_three_unit_delta_lead: u16 = 0xffff;
-
-fn trieSkipValue(pos: usize, lead: u16) usize {
-    if (lead < trie_min_two_unit_value_lead) return pos;
-    if (lead < trie_three_unit_value_lead) return pos + 1;
-    return pos + 2;
-}
-
-fn trieSkipNodeValue(pos: usize, lead: u16) usize {
-    if (lead < trie_min_two_unit_node_value_lead) return pos;
-    if (lead < trie_three_unit_node_value_lead) return pos + 1;
-    return pos + 2;
-}
-
+// and defers to dictionary lookup for scripts without spaces between words.
+// The walk is icu_segmenter's DictionaryBreakIterator (complex/dictionary.rs):
+// greedy longest-prefix match, backtracking on a failed extension, gated on
+// grapheme boundaries. The trie is ICU4C's BytesTrie (bytestrie.cpp/.h,
+// vendor/icu4c), the format of ICU's thai/lao/khmer/burmese .dict files;
+// codepoints enter through BytesDictionaryMatcher::transform
+// (dictionarydata.cpp). Values are skipped, never decoded.
 const TrieResult = enum { no_match, no_value, final_value, intermediate };
-
-fn trieU16Lead(supplementary: u21) u16 {
-    return @intCast((@as(u32, supplementary) >> 10) + 0xd7c0);
-}
-
-fn trieU16Tail(supplementary: u21) u16 {
-    return @intCast((@as(u32, supplementary) & 0x3ff) | 0xdc00);
-}
-
-const TrieIterator = struct {
-    bytes: []const u8,
-    pos: ?usize = 0,
-    remaining_match_length: ?usize = null,
-
-    fn stop(self: *TrieIterator) void {
-        self.pos = null;
-    }
-
-    fn jumpByDelta(self: *TrieIterator, pos: usize) ?usize {
-        const delta = trieGet(self.bytes, pos) orelse return null;
-        if (delta < trie_min_two_unit_delta_lead) return pos + 1 + delta;
-        if (delta == trie_three_unit_delta_lead) {
-            const hi = trieGet(self.bytes, pos + 1) orelse return null;
-            const lo = trieGet(self.bytes, pos + 2) orelse return null;
-            return std.math.add(usize, pos + 3, (@as(usize, hi) << 16) | lo) catch null;
-        }
-        const lo = trieGet(self.bytes, pos + 1) orelse return null;
-        return std.math.add(usize, pos + 2, (@as(usize, delta - trie_min_two_unit_delta_lead) << 16) | lo) catch null;
-    }
-
-    fn skipValuePos(self: *TrieIterator, pos: usize) ?usize {
-        const lead = trieGet(self.bytes, pos) orelse return null;
-        return trieSkipValue(pos + 1, lead & 0x7fff);
-    }
-
-    fn skipDelta(self: *TrieIterator, pos: usize) ?usize {
-        const delta = trieGet(self.bytes, pos) orelse return null;
-        if (delta < trie_min_two_unit_delta_lead) return pos + 1;
-        if (delta == trie_three_unit_delta_lead) return pos + 3;
-        return pos + 2;
-    }
-
-    fn getValue(self: *TrieIterator, pos: usize) TrieResult {
-        const lead_unit = trieGet(self.bytes, pos) orelse return .no_match;
-        return if (lead_unit & trie_value_is_final != 0) .final_value else .intermediate;
-    }
-
-    fn branchNext(self: *TrieIterator, start_pos: usize, start_length: usize, in_unit: u16) TrieResult {
-        var pos = start_pos;
-        var length = start_length;
-        if (length == 0) {
-            length = trieGet(self.bytes, pos) orelse {
-                self.stop();
-                return .no_match;
-            };
-            pos += 1;
-        }
-        length += 1;
-
-        while (length > trie_max_branch_linear_sub_node_length) {
-            const probe = trieGet(self.bytes, pos) orelse {
-                self.stop();
-                return .no_match;
-            };
-            if (in_unit < probe) {
-                length >>= 1;
-                pos = self.jumpByDelta(pos + 1) orelse {
-                    self.stop();
-                    return .no_match;
-                };
-            } else {
-                length = length - (length >> 1);
-                pos = self.skipDelta(pos + 1) orelse {
-                    self.stop();
-                    return .no_match;
-                };
-            }
-        }
-
-        while (true) {
-            const probe = trieGet(self.bytes, pos) orelse {
-                self.stop();
-                return .no_match;
-            };
-            if (in_unit == probe) {
-                pos += 1;
-                var node = trieGet(self.bytes, pos) orelse {
-                    self.stop();
-                    return .no_match;
-                };
-                if (node & trie_value_is_final != 0) {
-                    self.pos = pos;
-                    return self.getValue(pos);
-                }
-                pos += 1;
-                if (node < trie_min_two_unit_value_lead) {
-                    pos += node;
-                } else if (node < trie_three_unit_value_lead) {
-                    const lo = trieGet(self.bytes, pos) orelse {
-                        self.stop();
-                        return .no_match;
-                    };
-                    pos += ((@as(usize, node - trie_min_two_unit_value_lead) << 16) | lo) + 1;
-                } else {
-                    const hi = trieGet(self.bytes, pos) orelse {
-                        self.stop();
-                        return .no_match;
-                    };
-                    const lo = trieGet(self.bytes, pos + 1) orelse {
-                        self.stop();
-                        return .no_match;
-                    };
-                    pos = std.math.add(usize, pos + 2, (@as(usize, hi) << 16) | lo) catch {
-                        self.stop();
-                        return .no_match;
-                    };
-                }
-                node = trieGet(self.bytes, pos) orelse {
-                    self.stop();
-                    return .no_match;
-                };
-                self.pos = pos;
-                if (node >= trie_min_value_lead) return self.getValue(pos);
-                return .no_value;
-            }
-            length -= 1;
-            pos = self.skipValuePos(pos + 1) orelse {
-                self.stop();
-                return .no_match;
-            };
-            if (length <= 1) break;
-        }
-
-        const probe2 = trieGet(self.bytes, pos) orelse {
-            self.stop();
-            return .no_match;
-        };
-        if (in_unit == probe2) {
-            pos += 1;
-            self.pos = pos;
-            const node = trieGet(self.bytes, pos) orelse {
-                self.stop();
-                return .no_match;
-            };
-            if (node >= trie_min_value_lead) return self.getValue(pos);
-            return .no_value;
-        }
-        self.stop();
-        return .no_match;
-    }
-
-    fn nextImpl(self: *TrieIterator, start_pos: usize, in_unit: u16) TrieResult {
-        var node = trieGet(self.bytes, start_pos) orelse {
-            self.stop();
-            return .no_match;
-        };
-        var pos = start_pos + 1;
-        while (true) {
-            if (node < trie_min_linear_match) {
-                return self.branchNext(pos, node, in_unit);
-            } else if (node < trie_min_value_lead) {
-                const length = node - trie_min_linear_match;
-                const probe = trieGet(self.bytes, pos) orelse {
-                    self.stop();
-                    return .no_match;
-                };
-                if (in_unit == probe) {
-                    pos += 1;
-                    if (length == 0) {
-                        self.remaining_match_length = null;
-                        self.pos = pos;
-                        node = trieGet(self.bytes, pos) orelse {
-                            self.stop();
-                            return .no_match;
-                        };
-                        if (node >= trie_min_value_lead) return self.getValue(pos);
-                        return .no_value;
-                    }
-                    self.remaining_match_length = @as(usize, length) - 1;
-                    self.pos = pos;
-                    return .no_value;
-                }
-                break;
-            } else if (node & trie_value_is_final != 0) {
-                break;
-            } else {
-                pos = trieSkipNodeValue(pos, node);
-                node &= trie_node_type_mask;
-            }
-        }
-        self.stop();
-        return .no_match;
-    }
-
-    fn next16(self: *TrieIterator, c: u16) TrieResult {
-        const pos = self.pos orelse return .no_match;
-        if (self.remaining_match_length) |length| {
-            const probe = trieGet(self.bytes, pos) orelse {
-                self.stop();
-                return .no_match;
-            };
-            if (c == probe) {
-                const new_pos = pos + 1;
-                self.pos = new_pos;
-                if (length == 0) {
-                    self.remaining_match_length = null;
-                    const node = trieGet(self.bytes, new_pos) orelse {
-                        self.stop();
-                        return .no_match;
-                    };
-                    if (node >= trie_min_value_lead) return self.getValue(new_pos);
-                } else {
-                    self.remaining_match_length = length - 1;
-                }
-                return .no_value;
-            }
-            self.stop();
-            return .no_match;
-        }
-        return self.nextImpl(pos, c);
-    }
-
-    fn next32(self: *TrieIterator, c: u21) TrieResult {
-        if (c <= 0xffff) return self.next16(@intCast(c));
-        const lead_result = self.next16(trieU16Lead(c));
-        return switch (lead_result) {
-            .no_value, .intermediate => self.next16(trieU16Tail(c)),
-            else => .no_match,
-        };
-    }
-};
-
-// ICU4C BytesTrie (bytestrie.cpp/.h, vendor/icu4c), the format of ICU's
-// thai/lao/khmer/burmese .dict files. Codepoints enter through
-// BytesDictionaryMatcher::transform (dictionarydata.cpp). Values are
-// skipped, never decoded, same as TrieIterator above.
 const bytes_trie_max_branch_linear_sub_node_length: usize = 5;
 const bytes_trie_min_linear_match: u8 = 0x10;
 const bytes_trie_min_value_lead: u8 = 0x20;
@@ -1577,11 +1286,10 @@ pub const WordDictionaries = struct {
     khmer: ?Trie = null,
     myanmar: ?Trie = null,
 
-    pub const Trie = union(enum) {
-        /// ICU4C UCharsTrie, little-endian u16 units.
-        uchars: []const u8,
-        /// ICU4C BytesTrie over codepoints minus `offset_base` (DictionaryData TRANSFORM_TYPE_OFFSET).
-        bytes: struct { data: []const u8, offset_base: u21 },
+    /// ICU4C BytesTrie over codepoints minus `offset_base` (DictionaryData TRANSFORM_TYPE_OFFSET).
+    pub const Trie = struct {
+        data: []const u8,
+        offset_base: u21,
 
         /// Parses one ICU `.dict` item (data header "Dict", int32 indexes[8], trie).
         /// The returned trie borrows `blob`.
@@ -1598,23 +1306,19 @@ pub const WordDictionaries = struct {
             const transform_type_mask = 0x7f000000;
             const transform_type_offset = 0x1000000;
             const transform_offset_mask = 0x1fffff;
-            return switch (indexes[4] & trie_type_mask) {
-                0 => if (indexes[5] & transform_type_mask == transform_type_offset)
-                    .{ .bytes = .{ .data = trie, .offset_base = @intCast(indexes[5] & transform_offset_mask) } }
-                else
-                    error.InvalidIcuDictionary,
-                1 => .{ .uchars = trie },
-                else => error.InvalidIcuDictionary,
-            };
+            const trie_type_bytes = 0;
+            if (indexes[4] & trie_type_mask != trie_type_bytes or indexes[5] & transform_type_mask != transform_type_offset)
+                return error.InvalidIcuDictionary;
+            return .{ .data = trie, .offset_base = @intCast(indexes[5] & transform_offset_mask) };
         }
     };
 
-    /// The icu4x-derived set compiled in by `-Dword-dictionaries` (~1.77 MB), else empty.
+    /// ICU 78.1's .dict files compiled in by `-Dword-dictionaries` (~988 KB), else empty.
     pub const embedded: WordDictionaries = if (build_options.word_dictionaries) .{
-        .thai = .{ .uchars = @embedFile("unicode/dict/thaidict.bin") },
-        .lao = .{ .uchars = @embedFile("unicode/dict/laodict.bin") },
-        .khmer = .{ .uchars = @embedFile("unicode/dict/khmerdict.bin") },
-        .myanmar = .{ .uchars = @embedFile("unicode/dict/burmesedict.bin") },
+        .thai = Trie.parseIcuDict(@embedFile("unicode/dict/thaidict.dict")) catch unreachable,
+        .lao = Trie.parseIcuDict(@embedFile("unicode/dict/laodict.dict")) catch unreachable,
+        .khmer = Trie.parseIcuDict(@embedFile("unicode/dict/khmerdict.dict")) catch unreachable,
+        .myanmar = Trie.parseIcuDict(@embedFile("unicode/dict/burmesedict.dict")) catch unreachable,
     } else .{};
 
     /// Reads the four `brkitr/*dict.dict` items from an ICU common data
@@ -1698,17 +1402,6 @@ pub const DictionaryBreakIterator = struct {
     text: []const u21,
     pos: usize = 0,
 
-    const WalkIterator = union(enum) {
-        uchars: TrieIterator,
-        bytes: BytesTrieIterator,
-
-        fn next32(self: *WalkIterator, codepoint: u21) TrieResult {
-            return switch (self.*) {
-                inline else => |*iter| iter.next32(codepoint),
-            };
-        }
-    };
-
     pub fn init(trie: WordDictionaries.Trie, text: []const u21) DictionaryBreakIterator {
         return .{ .trie = trie, .text = text };
     }
@@ -1718,10 +1411,7 @@ pub const DictionaryBreakIterator = struct {
     pub fn next(self: *DictionaryBreakIterator) ?usize {
         if (self.pos >= self.text.len) return null;
 
-        var iter: WalkIterator = switch (self.trie) {
-            .uchars => |data| .{ .uchars = .{ .bytes = data } },
-            .bytes => |trie| .{ .bytes = .{ .bytes = trie.data, .offset_base = trie.offset_base } },
-        };
+        var iter: BytesTrieIterator = .{ .bytes = self.trie.data, .offset_base = self.trie.offset_base };
         var intermediate_end: ?usize = null;
         var saw_prefix_only = false;
 

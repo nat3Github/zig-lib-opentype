@@ -68,7 +68,7 @@ pub fn build(b: *std.Build) void {
     const enable_word_dictionaries = b.option(
         bool,
         "word-dictionaries",
-        "Embed the Thai/Lao/Khmer/Burmese word dictionaries (~1.77 MB) as unicode.WordDictionaries.embedded, the default for line breaking. Off: callers supply their own or get plain UAX #14 (breaks only at spaces/punctuation in those scripts)",
+        "Embed the Thai/Lao/Khmer/Burmese word dictionaries (~988 KB, ICU 78.1) as unicode.WordDictionaries.embedded, the default for line breaking. Off: callers supply their own or get plain UAX #14 (breaks only at spaces/punctuation in those scripts)",
     ) orelse true;
 
     const discovery_options = b.addOptions();
