@@ -863,24 +863,16 @@ fn shapeBidiParagraphImpl(
     defer allocator.free(cmaps);
     for (fonts, cmaps) |font, *out| out.* = if (font.tableData(.{ 'c', 'm', 'a', 'p' })) |d| parsing.Table.cmap.resolve(d) else null;
 
-    // Per-codepoint fallback font (first font whose cmap covers it), an
-    // uncovered codepoint inheriting the previous one's font like
-    // `itemizeByFontCoverage`.
     const font_of = try allocator.alloc(usize, codepoints.len);
     defer allocator.free(font_of);
 
-    {
-        var previous_font_index: usize = 0;
-        for (codepoints, 0..) |cp, i| {
-            classes[i] = unicode.BidiClass.of(cp);
-            const raw_script = unicode.scriptOf(cp);
-            resolved_scripts[i] = raw_script;
-            script_is_strong[i] = !unicode.scriptIsWeak(raw_script);
-            const font_index = coverageFontIndex(cmaps, cp) orelse previous_font_index;
-            font_of[i] = font_index;
-            previous_font_index = font_index;
-        }
+    for (codepoints, 0..) |cp, i| {
+        classes[i] = unicode.BidiClass.of(cp);
+        const raw_script = unicode.scriptOf(cp);
+        resolved_scripts[i] = raw_script;
+        script_is_strong[i] = !unicode.scriptIsWeak(raw_script);
     }
+    assignFontsByGrapheme(cmaps, codepoints, font_of);
     unicode.resolveScriptsInPlace(resolved_scripts);
 
     const levels = try unicode.Bidi.paragraphEmbeddingLevels(allocator, classes, base_direction, codepoints);
@@ -988,21 +980,70 @@ pub const Span = struct {
     end: usize,
 };
 
-fn coverageFontIndex(cmaps: []const ?parsing.Table.cmap.Resolved, codepoint: u21) ?usize {
-    for (cmaps, 0..) |cmap, i| {
-        const resolved = cmap orelse continue;
-        if (resolved.lookup(codepoint)) |glyph_id| {
-            if (glyph_id != 0) return i;
+fn cmapMaps(cmap: parsing.Table.cmap.Resolved, codepoint: u21) bool {
+    const glyph_id = cmap.lookup(codepoint) orelse return false;
+    return glyph_id != 0;
+}
+
+/// Whether shaping `codepoint` with this cmap avoids .notdef: mapped
+/// directly, hidden as a default ignorable, or decomposable into mapped
+/// pieces (hb's normalizer decomposes what the font lacks).
+fn cmapCovers(cmap: parsing.Table.cmap.Resolved, codepoint: u21) bool {
+    if (cmapMaps(cmap, codepoint) or unicode.isDefaultIgnorable(codepoint)) return true;
+    const pieces = unicode.decomposeCanonical(codepoint) orelse return false;
+    return cmapCovers(cmap, pieces.first) and (pieces.second == 0 or cmapCovers(cmap, pieces.second));
+}
+
+/// A mark the font lacks still counts when it recomposes with the base into
+/// a mapped precomposed codepoint, as hb's recompose round does.
+fn cmapCoversGrapheme(cmap: parsing.Table.cmap.Resolved, grapheme: []const u21) bool {
+    var base = grapheme[0];
+    for (grapheme[1..]) |codepoint| {
+        if (unicode.composeCanonical(base, codepoint)) |composed| {
+            if (cmapMaps(cmap, composed)) {
+                base = composed;
+                continue;
+            }
         }
+        if (!cmapCovers(cmap, codepoint)) return false;
+    }
+    return cmapCovers(cmap, base);
+}
+
+/// First font covering the whole grapheme, else the first covering its base,
+/// else null (an all-ignorable or uncovered grapheme inherits its neighbour).
+fn graphemeFontIndex(cmaps: []const ?parsing.Table.cmap.Resolved, grapheme: []const u21) ?usize {
+    for (grapheme) |codepoint| {
+        if (!unicode.isDefaultIgnorable(codepoint)) break;
+    } else return null;
+    for (cmaps, 0..) |cmap, i| {
+        if (cmapCoversGrapheme(cmap orelse continue, grapheme)) return i;
+    }
+    for (cmaps, 0..) |cmap, i| {
+        if (cmapMaps(cmap orelse continue, grapheme[0])) return i;
     }
     return null;
 }
 
+/// `font_of[i]` = fallback font for `text[i]`, chosen per grapheme cluster
+/// so a base and its marks never split across fonts. An uncovered grapheme
+/// inherits the previous one's font (`fonts[0]` at the start).
+fn assignFontsByGrapheme(cmaps: []const ?parsing.Table.cmap.Resolved, text: []const u21, font_of: []usize) void {
+    if (cmaps.len == 1) return @memset(font_of, 0);
+    var previous_font_index: usize = 0;
+    var start: usize = 0;
+    var graphemes = unicode.GraphemeBreakIterator.init(text);
+    while (graphemes.next()) |grapheme| {
+        const font_index = graphemeFontIndex(cmaps, grapheme) orelse previous_font_index;
+        @memset(font_of[start..][0..grapheme.len], font_index);
+        start += grapheme.len;
+        previous_font_index = font_index;
+    }
+}
+
 /// Itemizes `text` into maximal spans, each assigned the first font in
-/// `fonts` (priority order) whose cmap covers every codepoint in the span.
-/// A codepoint uncovered by any font attaches to the previous span's font
-/// (falls back to .notdef there) rather than forcing its own span - simplest
-/// rule that still keeps span count minimal.
+/// `fonts` (priority order) covering every grapheme cluster in the span
+/// (see `assignFontsByGrapheme`).
 pub fn itemizeByFontCoverage(allocator: std.mem.Allocator, fonts: []const parsing.Font, text: []const u21) ![]Span {
     var spans: std.ArrayList(Span) = .empty;
     errdefer spans.deinit(allocator);
@@ -1012,17 +1053,18 @@ pub fn itemizeByFontCoverage(allocator: std.mem.Allocator, fonts: []const parsin
     defer allocator.free(cmaps);
     for (fonts, cmaps) |font, *out| out.* = if (font.tableData(.{ 'c', 'm', 'a', 'p' })) |d| parsing.Table.cmap.resolve(d) else null;
 
-    var current_font = coverageFontIndex(cmaps, text[0]) orelse 0;
+    const font_of = try allocator.alloc(usize, text.len);
+    defer allocator.free(font_of);
+    assignFontsByGrapheme(cmaps, text, font_of);
+
     var start: usize = 0;
-    for (text[1..], 1..) |codepoint, i| {
-        const font_index = coverageFontIndex(cmaps, codepoint) orelse current_font;
-        if (font_index != current_font) {
-            try spans.append(allocator, .{ .font_index = current_font, .start = start, .end = i });
+    for (font_of[1..], 1..) |font_index, i| {
+        if (font_index != font_of[start]) {
+            try spans.append(allocator, .{ .font_index = font_of[start], .start = start, .end = i });
             start = i;
-            current_font = font_index;
         }
     }
-    try spans.append(allocator, .{ .font_index = current_font, .start = start, .end = text.len });
+    try spans.append(allocator, .{ .font_index = font_of[start], .start = start, .end = text.len });
     return spans.toOwnedSlice(allocator);
 }
 
