@@ -1101,8 +1101,8 @@ pub fn backspaceStart(utf8: []const u8, end: usize) usize {
 // value *decode* arithmetic is dropped.
 
 fn trieGet(bytes: []const u8, pos: usize) ?u16 {
-    const byte_off = pos * 2;
-    if (byte_off + 2 > bytes.len) return null;
+    const byte_off = std.math.mul(usize, pos, 2) catch return null;
+    if (byte_off >= bytes.len or bytes.len - byte_off < 2) return null;
     return std.mem.readInt(u16, bytes[byte_off..][0..2], .little);
 }
 
@@ -1131,7 +1131,7 @@ fn trieSkipNodeValue(pos: usize, lead: u16) usize {
     return pos + 2;
 }
 
-const TrieResult = union(enum) { no_match, no_value, final_value: i32, intermediate: i32 };
+const TrieResult = enum { no_match, no_value, final_value, intermediate };
 
 fn trieU16Lead(supplementary: u21) u16 {
     return @intCast((@as(u32, supplementary) >> 10) + 0xd7c0);
@@ -1156,10 +1156,10 @@ const TrieIterator = struct {
         if (delta == trie_three_unit_delta_lead) {
             const hi = trieGet(self.bytes, pos + 1) orelse return null;
             const lo = trieGet(self.bytes, pos + 2) orelse return null;
-            return pos + ((@as(usize, hi) << 16) | lo) + 3;
+            return std.math.add(usize, pos + 3, (@as(usize, hi) << 16) | lo) catch null;
         }
         const lo = trieGet(self.bytes, pos + 1) orelse return null;
-        return pos + ((@as(usize, delta - trie_min_two_unit_delta_lead) << 16) | lo) + 2;
+        return std.math.add(usize, pos + 2, (@as(usize, delta - trie_min_two_unit_delta_lead) << 16) | lo) catch null;
     }
 
     fn skipValuePos(self: *TrieIterator, pos: usize) ?usize {
@@ -1174,36 +1174,9 @@ const TrieIterator = struct {
         return pos + 2;
     }
 
-    fn readValue(self: *TrieIterator, pos: usize, lead_unit: u16) ?i32 {
-        if (lead_unit < trie_min_two_unit_value_lead) return lead_unit;
-        if (lead_unit < trie_three_unit_value_lead) {
-            const lo = trieGet(self.bytes, pos) orelse return null;
-            return (@as(i32, lead_unit - trie_min_two_unit_value_lead) << 16) | lo;
-        }
-        const hi = trieGet(self.bytes, pos) orelse return null;
-        const lo = trieGet(self.bytes, pos + 1) orelse return null;
-        return (@as(i32, hi) << 16) | lo;
-    }
-
-    fn readNodeValue(self: *TrieIterator, pos: usize, lead_unit: u16) ?i32 {
-        if (lead_unit < trie_min_two_unit_node_value_lead) return @as(i32, lead_unit >> 6) - 1;
-        if (lead_unit < trie_three_unit_node_value_lead) {
-            const lo = trieGet(self.bytes, pos) orelse return null;
-            return (@as(i32, (lead_unit & 0x7fc0) - trie_min_two_unit_node_value_lead) << 10) | lo;
-        }
-        const hi = trieGet(self.bytes, pos) orelse return null;
-        const lo = trieGet(self.bytes, pos + 1) orelse return null;
-        return (@as(i32, hi) << 16) | lo;
-    }
-
     fn getValue(self: *TrieIterator, pos: usize) TrieResult {
         const lead_unit = trieGet(self.bytes, pos) orelse return .no_match;
-        if (lead_unit & trie_value_is_final == trie_value_is_final) {
-            const v = self.readValue(pos + 1, lead_unit & 0x7fff) orelse return .no_match;
-            return .{ .final_value = v };
-        }
-        const v = self.readNodeValue(pos + 1, lead_unit) orelse return .no_match;
-        return .{ .intermediate = v };
+        return if (lead_unit & trie_value_is_final != 0) .final_value else .intermediate;
     }
 
     fn branchNext(self: *TrieIterator, start_pos: usize, start_length: usize, in_unit: u16) TrieResult {
@@ -1271,7 +1244,10 @@ const TrieIterator = struct {
                         self.stop();
                         return .no_match;
                     };
-                    pos += ((@as(usize, hi) << 16) | lo) + 2;
+                    pos = std.math.add(usize, pos + 2, (@as(usize, hi) << 16) | lo) catch {
+                        self.stop();
+                        return .no_match;
+                    };
                 }
                 node = trieGet(self.bytes, pos) orelse {
                     self.stop();
@@ -1388,26 +1364,291 @@ const TrieIterator = struct {
     }
 };
 
+// ICU4C BytesTrie (bytestrie.cpp/.h, vendor/icu4c), the format of ICU's
+// thai/lao/khmer/burmese .dict files. Codepoints enter through
+// BytesDictionaryMatcher::transform (dictionarydata.cpp). Values are
+// skipped, never decoded, same as TrieIterator above.
+const bytes_trie_max_branch_linear_sub_node_length: usize = 5;
+const bytes_trie_min_linear_match: u8 = 0x10;
+const bytes_trie_min_value_lead: u8 = 0x20;
+const bytes_trie_value_is_final: u8 = 1;
+const bytes_trie_min_one_byte_value_lead: u8 = 0x10;
+const bytes_trie_min_two_byte_value_lead: u8 = 0x51;
+const bytes_trie_min_three_byte_value_lead: u8 = 0x6c;
+const bytes_trie_four_byte_value_lead: u8 = 0x7e;
+const bytes_trie_min_two_byte_delta_lead: u8 = 0xc0;
+const bytes_trie_min_three_byte_delta_lead: u8 = 0xf0;
+const bytes_trie_four_byte_delta_lead: u8 = 0xfe;
+
+const BytesTrieIterator = struct {
+    bytes: []const u8,
+    offset_base: u21,
+    pos: ?usize = 0,
+    remaining_match_length: ?usize = null,
+
+    const Error = error{OutOfBounds};
+
+    fn transform(self: *const BytesTrieIterator, codepoint: u21) u8 {
+        if (codepoint == 0x200D) return 0xff;
+        if (codepoint == 0x200C) return 0xfe;
+        // ICU's U_SENTINEL (-1) for out-of-range input wraps to 0xff in BytesTrie::next.
+        if (codepoint < self.offset_base or codepoint - self.offset_base > 0xfd) return 0xff;
+        return @intCast(codepoint - self.offset_base);
+    }
+
+    fn byteAt(self: *const BytesTrieIterator, pos: usize) Error!u8 {
+        if (pos >= self.bytes.len) return error.OutOfBounds;
+        return self.bytes[pos];
+    }
+
+    fn readBigEndian(self: *const BytesTrieIterator, pos: usize, count: usize) Error!usize {
+        var value: usize = 0;
+        for (0..count) |k| value = (value << 8) | try self.byteAt(pos + k);
+        return value;
+    }
+
+    fn advance(pos: usize, delta: usize) Error!usize {
+        return std.math.add(usize, pos, delta) catch error.OutOfBounds;
+    }
+
+    fn valueResult(node: u8) TrieResult {
+        return if (node & bytes_trie_value_is_final != 0) .final_value else .intermediate;
+    }
+
+    fn resultAt(self: *const BytesTrieIterator, pos: usize) Error!TrieResult {
+        const node = try self.byteAt(pos);
+        return if (node >= bytes_trie_min_value_lead) valueResult(node) else .no_value;
+    }
+
+    fn skipValue(pos: usize, lead_byte: u8) usize {
+        if (lead_byte < bytes_trie_min_two_byte_value_lead << 1) return pos;
+        if (lead_byte < bytes_trie_min_three_byte_value_lead << 1) return pos + 1;
+        if (lead_byte < bytes_trie_four_byte_value_lead << 1) return pos + 2;
+        return pos + 3 + ((lead_byte >> 1) & 1);
+    }
+
+    fn skipDelta(self: *const BytesTrieIterator, pos: usize) Error!usize {
+        const delta = try self.byteAt(pos);
+        if (delta < bytes_trie_min_two_byte_delta_lead) return pos + 1;
+        if (delta < bytes_trie_min_three_byte_delta_lead) return pos + 2;
+        if (delta < bytes_trie_four_byte_delta_lead) return pos + 3;
+        return pos + 4 + (delta & 1);
+    }
+
+    fn jumpByDelta(self: *const BytesTrieIterator, pos: usize) Error!usize {
+        const delta = try self.byteAt(pos);
+        if (delta < bytes_trie_min_two_byte_delta_lead) return pos + 1 + delta;
+        if (delta < bytes_trie_min_three_byte_delta_lead)
+            return advance(pos + 2, (@as(usize, delta - bytes_trie_min_two_byte_delta_lead) << 8) | try self.byteAt(pos + 1));
+        if (delta < bytes_trie_four_byte_delta_lead)
+            return advance(pos + 3, (@as(usize, delta - bytes_trie_min_three_byte_delta_lead) << 16) | try self.readBigEndian(pos + 1, 2));
+        if (delta == bytes_trie_four_byte_delta_lead) return advance(pos + 4, try self.readBigEndian(pos + 1, 3));
+        return advance(pos + 5, try self.readBigEndian(pos + 1, 4));
+    }
+
+    fn branchNext(self: *BytesTrieIterator, start_pos: usize, start_length: usize, in_byte: u8) Error!TrieResult {
+        var pos = start_pos;
+        var length = start_length;
+        if (length == 0) {
+            length = try self.byteAt(pos);
+            pos += 1;
+        }
+        length += 1;
+        while (length > bytes_trie_max_branch_linear_sub_node_length) {
+            const probe = try self.byteAt(pos);
+            pos += 1;
+            if (in_byte < probe) {
+                length >>= 1;
+                pos = try self.jumpByDelta(pos);
+            } else {
+                length = length - (length >> 1);
+                pos = try self.skipDelta(pos);
+            }
+        }
+        while (true) {
+            const probe = try self.byteAt(pos);
+            pos += 1;
+            if (in_byte == probe) {
+                const node = try self.byteAt(pos);
+                if (node & bytes_trie_value_is_final != 0) {
+                    self.pos = pos;
+                    return .final_value;
+                }
+                pos += 1;
+                const lead = node >> 1;
+                const delta: usize = if (lead < bytes_trie_min_one_byte_value_lead)
+                    return error.OutOfBounds
+                else if (lead < bytes_trie_min_two_byte_value_lead)
+                    lead - bytes_trie_min_one_byte_value_lead
+                else if (lead < bytes_trie_min_three_byte_value_lead) blk: {
+                    pos += 1;
+                    break :blk (@as(usize, lead - bytes_trie_min_two_byte_value_lead) << 8) | try self.byteAt(pos - 1);
+                } else if (lead < bytes_trie_four_byte_value_lead) blk: {
+                    pos += 2;
+                    break :blk (@as(usize, lead - bytes_trie_min_three_byte_value_lead) << 16) | try self.readBigEndian(pos - 2, 2);
+                } else if (lead == bytes_trie_four_byte_value_lead) blk: {
+                    pos += 3;
+                    break :blk try self.readBigEndian(pos - 3, 3);
+                } else blk: {
+                    pos += 4;
+                    break :blk try self.readBigEndian(pos - 4, 4);
+                };
+                pos = try advance(pos, delta);
+                self.pos = pos;
+                return self.resultAt(pos);
+            }
+            length -= 1;
+            pos = skipValue(pos + 1, try self.byteAt(pos));
+            if (length <= 1) break;
+        }
+        const probe = try self.byteAt(pos);
+        pos += 1;
+        if (in_byte == probe) {
+            self.pos = pos;
+            return self.resultAt(pos);
+        }
+        self.stop();
+        return .no_match;
+    }
+
+    fn nextImpl(self: *BytesTrieIterator, start_pos: usize, in_byte: u8) Error!TrieResult {
+        var pos = start_pos;
+        while (true) {
+            const node = try self.byteAt(pos);
+            pos += 1;
+            if (node < bytes_trie_min_linear_match) return self.branchNext(pos, node, in_byte);
+            if (node < bytes_trie_min_value_lead) {
+                const length = node - bytes_trie_min_linear_match;
+                if (in_byte != try self.byteAt(pos)) break;
+                pos += 1;
+                self.pos = pos;
+                if (length == 0) {
+                    self.remaining_match_length = null;
+                    return self.resultAt(pos);
+                }
+                self.remaining_match_length = length - 1;
+                return .no_value;
+            }
+            if (node & bytes_trie_value_is_final != 0) break;
+            pos = skipValue(pos, node);
+        }
+        self.stop();
+        return .no_match;
+    }
+
+    fn nextByte(self: *BytesTrieIterator, in_byte: u8) Error!TrieResult {
+        const pos = self.pos orelse return .no_match;
+        if (self.remaining_match_length) |length| {
+            if (in_byte != try self.byteAt(pos)) {
+                self.stop();
+                return .no_match;
+            }
+            self.pos = pos + 1;
+            if (length == 0) {
+                self.remaining_match_length = null;
+                return self.resultAt(pos + 1);
+            }
+            self.remaining_match_length = length - 1;
+            return .no_value;
+        }
+        return self.nextImpl(pos, in_byte);
+    }
+
+    fn stop(self: *BytesTrieIterator) void {
+        self.pos = null;
+    }
+
+    fn next32(self: *BytesTrieIterator, codepoint: u21) TrieResult {
+        return self.nextByte(self.transform(codepoint)) catch {
+            self.stop();
+            return .no_match;
+        };
+    }
+};
+
 pub const DictionaryScript = enum { thai, lao, khmer, myanmar };
 
-/// Word dictionaries for UAX #14 SA segmentation, one ICU4C UCharsTrie
-/// (little-endian u16) per script. A missing script falls back to plain
-/// UAX #14: no breaks inside the run, only at spaces and punctuation.
+/// Word dictionaries for UAX #14 SA segmentation, one ICU4C trie per
+/// script. A missing script falls back to plain UAX #14: no breaks inside
+/// the run, only at spaces and punctuation.
 pub const WordDictionaries = struct {
-    thai: ?[]const u8 = null,
-    lao: ?[]const u8 = null,
-    khmer: ?[]const u8 = null,
-    myanmar: ?[]const u8 = null,
+    thai: ?Trie = null,
+    lao: ?Trie = null,
+    khmer: ?Trie = null,
+    myanmar: ?Trie = null,
+
+    pub const Trie = union(enum) {
+        /// ICU4C UCharsTrie, little-endian u16 units.
+        uchars: []const u8,
+        /// ICU4C BytesTrie over codepoints minus `offset_base` (DictionaryData TRANSFORM_TYPE_OFFSET).
+        bytes: struct { data: []const u8, offset_base: u21 },
+
+        /// Parses one ICU `.dict` item (data header "Dict", int32 indexes[8], trie).
+        /// The returned trie borrows `blob`.
+        pub fn parseIcuDict(blob: []const u8) error{InvalidIcuDictionary}!Trie {
+            const body = icuDataBody(blob, "Dict") orelse return error.InvalidIcuDictionary;
+            if (body.len < 8 * 4) return error.InvalidIcuDictionary;
+            var indexes: [8]i32 = undefined;
+            for (&indexes, 0..) |*index, k| index.* = std.mem.readInt(i32, body[k * 4 ..][0..4], .little);
+            const trie_offset = std.math.cast(usize, indexes[0]) orelse return error.InvalidIcuDictionary;
+            const total_size = std.math.cast(usize, indexes[3]) orelse return error.InvalidIcuDictionary;
+            if (trie_offset < 8 * 4 or trie_offset > total_size or total_size > body.len) return error.InvalidIcuDictionary;
+            const trie = body[trie_offset..total_size];
+            const trie_type_mask = 7;
+            const transform_type_mask = 0x7f000000;
+            const transform_type_offset = 0x1000000;
+            const transform_offset_mask = 0x1fffff;
+            return switch (indexes[4] & trie_type_mask) {
+                0 => if (indexes[5] & transform_type_mask == transform_type_offset)
+                    .{ .bytes = .{ .data = trie, .offset_base = @intCast(indexes[5] & transform_offset_mask) } }
+                else
+                    error.InvalidIcuDictionary,
+                1 => .{ .uchars = trie },
+                else => error.InvalidIcuDictionary,
+            };
+        }
+    };
 
     /// The icu4x-derived set compiled in by `-Dword-dictionaries` (~1.77 MB), else empty.
     pub const embedded: WordDictionaries = if (build_options.word_dictionaries) .{
-        .thai = @embedFile("unicode/dict/thaidict.bin"),
-        .lao = @embedFile("unicode/dict/laodict.bin"),
-        .khmer = @embedFile("unicode/dict/khmerdict.bin"),
-        .myanmar = @embedFile("unicode/dict/burmesedict.bin"),
+        .thai = .{ .uchars = @embedFile("unicode/dict/thaidict.bin") },
+        .lao = .{ .uchars = @embedFile("unicode/dict/laodict.bin") },
+        .khmer = .{ .uchars = @embedFile("unicode/dict/khmerdict.bin") },
+        .myanmar = .{ .uchars = @embedFile("unicode/dict/burmesedict.bin") },
     } else .{};
 
-    pub fn forScript(self: WordDictionaries, script: DictionaryScript) ?[]const u8 {
+    /// Reads the four `brkitr/*dict.dict` items from an ICU common data
+    /// package (e.g. icudt78l.dat). Scripts without an item stay null.
+    /// The returned tries borrow `package`.
+    pub fn fromIcuCommonData(package: []const u8) error{ InvalidIcuData, InvalidIcuDictionary }!WordDictionaries {
+        const toc = icuDataBody(package, "CmnD") orelse return error.InvalidIcuData;
+        if (toc.len < 4) return error.InvalidIcuData;
+        const count = std.mem.readInt(u32, toc[0..4], .little);
+        const entries_end = std.math.add(usize, 4, std.math.mul(usize, count, 8) catch return error.InvalidIcuData) catch return error.InvalidIcuData;
+        if (entries_end > toc.len) return error.InvalidIcuData;
+        var result: WordDictionaries = .{};
+        for (0..count) |k| {
+            const name_offset = std.mem.readInt(u32, toc[4 + k * 8 ..][0..4], .little);
+            const data_offset = std.mem.readInt(u32, toc[8 + k * 8 ..][0..4], .little);
+            if (name_offset >= toc.len or data_offset > toc.len) return error.InvalidIcuData;
+            const name_end = std.mem.indexOfScalarPos(u8, toc, name_offset, 0) orelse return error.InvalidIcuData;
+            const name = toc[name_offset..name_end];
+            const slot: *?Trie = if (std.mem.endsWith(u8, name, "/brkitr/thaidict.dict"))
+                &result.thai
+            else if (std.mem.endsWith(u8, name, "/brkitr/laodict.dict"))
+                &result.lao
+            else if (std.mem.endsWith(u8, name, "/brkitr/khmerdict.dict"))
+                &result.khmer
+            else if (std.mem.endsWith(u8, name, "/brkitr/burmesedict.dict"))
+                &result.myanmar
+            else
+                continue;
+            slot.* = try Trie.parseIcuDict(toc[data_offset..]);
+        }
+        return result;
+    }
+
+    pub fn forScript(self: WordDictionaries, script: DictionaryScript) ?Trie {
         return switch (script) {
             .thai => self.thai,
             .lao => self.lao,
@@ -1416,6 +1657,17 @@ pub const WordDictionaries = struct {
         };
     }
 };
+
+// ICU data header (udata.cpp): u16 headerSize, magic 0xda 0x27, UDataInfo.
+// Only little-endian data is accepted.
+fn icuDataBody(blob: []const u8, data_format: *const [4]u8) ?[]const u8 {
+    if (blob.len < 20) return null;
+    const header_size = std.mem.readInt(u16, blob[0..2], .little);
+    if (blob[2] != 0xda or blob[3] != 0x27 or header_size < 20 or header_size > blob.len) return null;
+    const is_big_endian = blob[8];
+    if (is_big_endian != 0 or !std.mem.eql(u8, blob[12..16], data_format)) return null;
+    return blob[header_size..];
+}
 
 // Unicode block ranges for the four dictionary-segmented scripts —
 // deliberately not a general Script-property table (this codebase doesn't
@@ -1442,12 +1694,23 @@ pub fn dictionaryScriptOf(codepoint: u21) ?DictionaryScript {
 // call per candidate match end — no iterator-cloning/rewinding needed to
 // keep it in sync with trie backtracking.
 pub const DictionaryBreakIterator = struct {
-    trie_bytes: []const u8,
+    trie: WordDictionaries.Trie,
     text: []const u21,
     pos: usize = 0,
 
-    pub fn init(trie_bytes: []const u8, text: []const u21) DictionaryBreakIterator {
-        return .{ .trie_bytes = trie_bytes, .text = text };
+    const WalkIterator = union(enum) {
+        uchars: TrieIterator,
+        bytes: BytesTrieIterator,
+
+        fn next32(self: *WalkIterator, codepoint: u21) TrieResult {
+            return switch (self.*) {
+                inline else => |*iter| iter.next32(codepoint),
+            };
+        }
+    };
+
+    pub fn init(trie: WordDictionaries.Trie, text: []const u21) DictionaryBreakIterator {
+        return .{ .trie = trie, .text = text };
     }
 
     // Returns the next word-break position (a codepoint index into `text`),
@@ -1455,7 +1718,10 @@ pub const DictionaryBreakIterator = struct {
     pub fn next(self: *DictionaryBreakIterator) ?usize {
         if (self.pos >= self.text.len) return null;
 
-        var iter = TrieIterator{ .bytes = self.trie_bytes };
+        var iter: WalkIterator = switch (self.trie) {
+            .uchars => |data| .{ .uchars = .{ .bytes = data } },
+            .bytes => |trie| .{ .bytes = .{ .bytes = trie.data, .offset_base = trie.offset_base } },
+        };
         var intermediate_end: ?usize = null;
         var saw_prefix_only = false;
 
@@ -1509,10 +1775,10 @@ fn dictionaryRunEnd(text: []const u21, i: usize, script: DictionaryScript) usize
 // is re-walked from its start every time) — consistent with this file's
 // existing per-boundary local-scan style (e.g. numberRunEndsAt); revisit
 // only if profiling shows this matters for very long CJK/SEA-script runs.
-fn isDictionaryWordBoundary(text: []const u21, i: usize, script: DictionaryScript, trie_bytes: []const u8) bool {
+fn isDictionaryWordBoundary(text: []const u21, i: usize, script: DictionaryScript, trie: WordDictionaries.Trie) bool {
     const start = dictionaryRunStart(text, i, script);
     const end = dictionaryRunEnd(text, i, script);
-    var iter = DictionaryBreakIterator.init(trie_bytes, text[start..end]);
+    var iter = DictionaryBreakIterator.init(trie, text[start..end]);
     while (iter.next()) |brk| {
         const abs = start + brk;
         if (abs == i) return true;
@@ -2075,8 +2341,8 @@ pub const LineBreakIterator = struct {
             {
                 if (dictionaryScriptOf(self.text[boundary_index])) |script| {
                     if (dictionaryScriptOf(self.text[boundary_index - 1]) == script) {
-                        if (self.word_dictionaries.forScript(script)) |trie_bytes|
-                            is_break = isDictionaryWordBoundary(self.text, boundary_index, script, trie_bytes);
+                        if (self.word_dictionaries.forScript(script)) |trie|
+                            is_break = isDictionaryWordBoundary(self.text, boundary_index, script, trie);
                     }
                 }
             }
