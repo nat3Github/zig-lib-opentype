@@ -835,6 +835,7 @@ pub const GraphemeClusterBreak = enum {
     extended_pictographic,
 
     pub fn of(codepoint: u21) GraphemeClusterBreak {
+        if (codepoint <= 0xFFFF) return @fromBackingInt(@intCast(graphemeBmpEntry(codepoint) & 15));
         const class = packedLookup(&tables.grapheme_cluster_break_ranges, codepoint);
         if (class == no_class) return .other;
         return @fromBackingInt(@intCast(class));
@@ -845,7 +846,12 @@ const incb_extend: u8 = 1;
 const incb_linker: u8 = 2;
 const incb_consonant: u8 = 3;
 
+fn graphemeBmpEntry(codepoint: u21) u8 {
+    return tables.grapheme_bmp_blocks[@as(usize, tables.grapheme_bmp_index[codepoint >> 5]) * 32 + (codepoint & 31)];
+}
+
 fn indicConjunctBreakOf(codepoint: u21) u8 {
+    if (codepoint <= 0xFFFF) return graphemeBmpEntry(codepoint) >> 4;
     const class = packedLookup(&tables.indic_conjunct_break_ranges, codepoint);
     return if (class == no_class) 0 else class;
 }
@@ -853,9 +859,10 @@ fn indicConjunctBreakOf(codepoint: u21) u8 {
 // UAX #29 rules GB3-GB999: is there a boundary between text[i - 1] and
 // text[i]? GB1/GB2 (sot/eot) are handled by the iterator's loop bounds.
 fn isGraphemeBreakBefore(text: []const u21, i: usize) bool {
-    const prev = GraphemeClusterBreak.of(text[i - 1]);
-    const cur = GraphemeClusterBreak.of(text[i]);
+    return isGraphemeBreakBetween(text, i, GraphemeClusterBreak.of(text[i - 1]), GraphemeClusterBreak.of(text[i]));
+}
 
+fn isGraphemeBreakBetween(text: []const u21, i: usize, prev: GraphemeClusterBreak, cur: GraphemeClusterBreak) bool {
     if (prev == .cr and cur == .lf) return false; // GB3
     if (prev == .control or prev == .cr or prev == .lf) return true; // GB4
     if (cur == .control or cur == .cr or cur == .lf) return true; // GB5
@@ -927,6 +934,7 @@ const Utf8Codepoint = struct { cp: u21, len: usize };
 
 // Ill-formed bytes decode one at a time as U+FFFD so every byte is covered.
 fn decodeUtf8At(utf8: []const u8, i: usize) Utf8Codepoint {
+    if (utf8[i] < 0x80) return .{ .cp = utf8[i], .len = 1 };
     const len = std.unicode.utf8ByteSequenceLength(utf8[i]) catch return .{ .cp = 0xFFFD, .len = 1 };
     if (i + len > utf8.len) return .{ .cp = 0xFFFD, .len = 1 };
     const cp = std.unicode.utf8Decode(utf8[i..][0..len]) catch return .{ .cp = 0xFFFD, .len = 1 };
@@ -947,14 +955,19 @@ fn decodeUtf8Before(utf8: []const u8, end: usize) Utf8Codepoint {
 /// ponytail: a cluster longer than 128 codepoints is cut there; heap-backed
 /// lookback if zalgo text ever needs a single caret stop.
 pub fn nextGraphemeBoundary(utf8: []const u8, start: usize) usize {
+    // ASCII before ASCII always breaks (GB999), except CR LF (GB3).
+    if (start + 1 < utf8.len and utf8[start] < 0x80 and utf8[start + 1] < 0x80 and utf8[start] != '\r') return start + 1;
     var cluster: [128]u21 = undefined;
     var n: usize = 0;
     var i = start;
+    var prev_class: GraphemeClusterBreak = .other;
     while (i < utf8.len) {
         const d = decodeUtf8At(utf8, i);
         if (n == cluster.len) return i;
         cluster[n] = d.cp;
-        if (n > 0 and isGraphemeBreakBefore(cluster[0 .. n + 1], n)) return i;
+        const class = GraphemeClusterBreak.of(d.cp);
+        if (n > 0 and isGraphemeBreakBetween(cluster[0 .. n + 1], n, prev_class, class)) return i;
+        prev_class = class;
         n += 1;
         i += d.len;
     }
