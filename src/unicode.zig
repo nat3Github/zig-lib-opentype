@@ -77,6 +77,7 @@ pub const BidiClass = enum {
     pdi,
 
     pub fn of(codepoint: u21) BidiClass {
+        if (codepoint <= 0xFFFF) return @fromBackingInt(@intCast(tables.bidi_class_bmp_blocks[@as(usize, tables.bidi_class_bmp_index[codepoint >> 5]) * 32 + (codepoint & 31)]));
         const class = packedLookup(&tables.bidi_class_ranges, codepoint);
         if (class == no_class) return .l;
         return @fromBackingInt(@intCast(class));
