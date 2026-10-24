@@ -64,7 +64,8 @@ fn decodeSymbol(bits: u32, table: []const HuffmanCode, br: *BitReader) u32 {
         const nbits: u32 = table_element.bits - HUFFMAN_TABLE_BITS;
         br.dropBits(HUFFMAN_TABLE_BITS);
         table_index += table_element.value;
-        table_element = table[table_index + ((bits >> HUFFMAN_TABLE_BITS) & bitMask(nbits))];
+        const second_level_mask = (@as(u32, 1) << @as(u5, @truncate(nbits))) - 1;
+        table_element = table[table_index + ((bits >> HUFFMAN_TABLE_BITS) & second_level_mask)];
     }
     br.dropBits(table_element.bits);
     return table_element.value;
