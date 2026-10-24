@@ -178,6 +178,15 @@ fn canonicalBracket(codepoint: u21) u21 {
 }
 
 fn bracketPairOf(codepoint: u21) ?tables.BidiBracketPair {
+    if (codepoint < 0x80) return switch (codepoint) {
+        '(' => .{ .codepoint = '(', .paired_with = ')', .is_open = true },
+        ')' => .{ .codepoint = ')', .paired_with = '(', .is_open = false },
+        '[' => .{ .codepoint = '[', .paired_with = ']', .is_open = true },
+        ']' => .{ .codepoint = ']', .paired_with = '[', .is_open = false },
+        '{' => .{ .codepoint = '{', .paired_with = '}', .is_open = true },
+        '}' => .{ .codepoint = '}', .paired_with = '{', .is_open = false },
+        else => null,
+    };
     var lo: usize = 0;
     var hi: usize = tables.bidi_bracket_pairs.len;
     while (lo < hi) {
@@ -411,16 +420,25 @@ fn resolveIsolatingRunSequence(
     }
 }
 
-// Under a level-0 paragraph every one of these resolves to level 0: no
-// strong RTL, no numbers (I1 lifts EN/AN by two even at an even level) and
-// no explicit directional control that could push the stack off level 0.
-fn everyClassResolvesToLevelZero(classes: []const BidiClass) bool {
-    for (classes) |c| switch (c) {
-        .l, .es, .et, .cs, .nsm, .bn, .b, .s, .ws, .on => {},
-        .r, .al, .en, .an, .lre, .lro, .rle, .rlo, .pdf, .lri, .rli, .fsi, .pdi => return false,
-    };
-    return true;
+fn bidiClassMask(classes: []const BidiClass) u32 {
+    var mask: u32 = 0;
+    for (classes) |c| mask |= @as(u32, 1) << @backingInt(c);
+    return mask;
 }
+
+fn bidiClassSet(comptime members: []const BidiClass) u32 {
+    var mask: u32 = 0;
+    for (members) |c| mask |= @as(u32, 1) << @backingInt(c);
+    return mask;
+}
+
+// Without explicit codes, AN, and strong types of the other direction,
+// every character resolves to the paragraph level: at level 0 W7 turns EN
+// into L (sos and every strong type are L), at level 1 the neutrals sit
+// between R/sos/eos and resolve to R.
+const bidi_level_zero_classes = bidiClassSet(&.{ .l, .en, .es, .et, .cs, .nsm, .bn, .b, .s, .ws, .on });
+const bidi_level_one_classes = bidiClassSet(&.{ .r, .al, .es, .et, .cs, .nsm, .bn, .b, .s, .ws, .on });
+const bidi_rtl_strong_classes = bidiClassSet(&.{ .r, .al });
 
 pub const Bidi = struct {
     pub const ParagraphDirection = enum { auto, ltr, rtl };
@@ -445,12 +463,21 @@ pub const Bidi = struct {
         errdefer allocator.free(result);
         if (n == 0) return result;
 
-        if (base_direction != .rtl and everyClassResolvesToLevelZero(classes)) {
+        const present_classes = bidiClassMask(classes);
+        if (base_direction != .rtl and present_classes & ~bidi_level_zero_classes == 0) {
             @memset(result, 0);
             return result;
         }
+        if (present_classes & ~bidi_level_one_classes == 0 and
+            (base_direction == .rtl or (base_direction == .auto and present_classes & bidi_rtl_strong_classes != 0)))
+        {
+            @memset(result, 1);
+            return result;
+        }
 
-        var arena_state = std.heap.ArenaAllocator.init(allocator);
+        var small_paragraph_buffer: [2048]u8 = undefined;
+        var small_paragraph: std.heap.BufferFirstAllocator = .init(&small_paragraph_buffer, allocator);
+        var arena_state = std.heap.ArenaAllocator.init(small_paragraph.allocator());
         defer arena_state.deinit();
         const arena = arena_state.allocator();
 
@@ -465,7 +492,8 @@ pub const Bidi = struct {
 
         const work = try arena.alloc(BidiClass, n);
         @memcpy(work, classes);
-        const levels = try arena.alloc(u8, n);
+        const levels = result;
+        var has_isolate_initiator = false;
 
         // X1-X8: explicit embedding/override/isolate levels.
         var stack: [max_explicit_depth + 2]ExplicitStackEntry = undefined;
@@ -495,6 +523,7 @@ pub const Bidi = struct {
                     }
                 },
                 .rli, .lri, .fsi => {
+                    has_isolate_initiator = true;
                     const top = stack[stack_len - 1];
                     levels[i] = top.level;
                     if (top.override != .neutral) work[i] = if (top.override == .ltr) .l else .r;
@@ -550,9 +579,9 @@ pub const Bidi = struct {
         }
 
         // X9: indices of characters not removed (retained for W/N/I rules).
-        var run_indices: std.ArrayList(usize) = .empty;
+        var run_indices: std.ArrayList(usize) = try .initCapacity(arena, n);
         for (0..n) |i| {
-            if (!isRemovedByX9(work[i])) try run_indices.append(arena, i);
+            if (!isRemovedByX9(work[i])) run_indices.appendAssumeCapacity(i);
         }
 
         // BD7: level runs are maximal same-level stretches of run_indices.
@@ -574,49 +603,55 @@ pub const Bidi = struct {
         // otherwise a run processed after an adjacent one would see that
         // neighbor's already-bumped implicit level instead of its original
         // embedding level.
-        const explicit_levels = try arena.dupe(u8, levels);
+        const explicit_levels = if (runs.items.len > 1) try arena.dupe(u8, levels) else levels;
 
         // BD13/X10: chain level runs into isolating run sequences via
         // matching isolate initiator -> PDI links.
         const run_start_sentinel = runs.items.len;
-        const run_id_starting_at = try arena.alloc(usize, n + 1);
-        @memset(run_id_starting_at, run_start_sentinel);
-        for (runs.items, 0..) |run, run_id| {
-            run_id_starting_at[run_indices.items[run.filtered_start]] = run_id;
-        }
         const next_run = try arena.alloc(usize, runs.items.len);
         @memset(next_run, run_start_sentinel);
         const is_continuation = try arena.alloc(bool, runs.items.len);
         @memset(is_continuation, false);
-        for (runs.items, 0..) |run, run_id| {
-            const last_idx = run_indices.items[run.filtered_end - 1];
-            if (isIsolateInitiator(classes[last_idx])) {
-                const pdi_idx = matchingPdiIndex(classes, last_idx);
-                if (pdi_idx < n) {
-                    const follower = run_id_starting_at[pdi_idx];
-                    if (follower != run_start_sentinel) {
-                        next_run[run_id] = follower;
-                        is_continuation[follower] = true;
+        if (has_isolate_initiator) {
+            const run_id_starting_at = try arena.alloc(usize, n + 1);
+            @memset(run_id_starting_at, run_start_sentinel);
+            for (runs.items, 0..) |run, run_id| {
+                run_id_starting_at[run_indices.items[run.filtered_start]] = run_id;
+            }
+            for (runs.items, 0..) |run, run_id| {
+                const last_idx = run_indices.items[run.filtered_end - 1];
+                if (isIsolateInitiator(classes[last_idx])) {
+                    const pdi_idx = matchingPdiIndex(classes, last_idx);
+                    if (pdi_idx < n) {
+                        const follower = run_id_starting_at[pdi_idx];
+                        if (follower != run_start_sentinel) {
+                            next_run[run_id] = follower;
+                            is_continuation[follower] = true;
+                        }
                     }
                 }
             }
         }
 
+        var seq: std.ArrayList(usize) = if (has_isolate_initiator) try .initCapacity(arena, run_indices.items.len) else .empty;
         for (runs.items, 0..) |first_run, run_id| {
             if (is_continuation[run_id]) continue;
 
-            var seq: std.ArrayList(usize) = .empty;
-            var cur = run_id;
             var last_run = first_run;
-            while (true) {
-                const run = runs.items[cur];
-                last_run = run;
-                for (run_indices.items[run.filtered_start..run.filtered_end]) |idx| {
-                    try seq.append(arena, idx);
+            const seq_indices = if (next_run[run_id] == run_start_sentinel)
+                run_indices.items[first_run.filtered_start..first_run.filtered_end]
+            else blk: {
+                seq.clearRetainingCapacity();
+                var cur = run_id;
+                while (true) {
+                    const run = runs.items[cur];
+                    last_run = run;
+                    seq.appendSliceAssumeCapacity(run_indices.items[run.filtered_start..run.filtered_end]);
+                    if (next_run[cur] == run_start_sentinel) break;
+                    cur = next_run[cur];
                 }
-                if (next_run[cur] == run_start_sentinel) break;
-                cur = next_run[cur];
-            }
+                break :blk seq.items;
+            };
 
             const seq_level = first_run.level;
             const preceding_level = if (first_run.filtered_start > 0)
@@ -624,7 +659,7 @@ pub const Bidi = struct {
             else
                 paragraph_level;
 
-            const last_idx = seq.items[seq.items.len - 1];
+            const last_idx = seq_indices[seq_indices.len - 1];
             const unmatched_isolate = isIsolateInitiator(classes[last_idx]) and matchingPdiIndex(classes, last_idx) >= n;
             const following_level = if (unmatched_isolate)
                 paragraph_level
@@ -636,7 +671,7 @@ pub const Bidi = struct {
             const sos: BidiClass = if (@max(seq_level, preceding_level) % 2 == 1) .r else .l;
             const eos: BidiClass = if (@max(seq_level, following_level) % 2 == 1) .r else .l;
 
-            try resolveIsolatingRunSequence(arena, work, classes, codepoints, levels, seq.items, seq_level, sos, eos);
+            try resolveIsolatingRunSequence(arena, work, classes, codepoints, levels, seq_indices, seq_level, sos, eos);
         }
 
         // L1: reset segment/paragraph separators and trailing or
@@ -660,7 +695,6 @@ pub const Bidi = struct {
             }
         }
 
-        @memcpy(result, levels);
         return result;
     }
 
