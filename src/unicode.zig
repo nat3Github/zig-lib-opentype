@@ -1070,9 +1070,9 @@ pub fn backspaceStart(utf8: []const u8, end: usize) usize {
 // Dictionary-based word segmentation (Thai/Lao/Khmer/Myanmar): UAX #14
 // leaves the Complex Context (SA) class with no default break opportunities
 // and defers to dictionary lookup for scripts without spaces between words.
-// The walk is icu_segmenter's DictionaryBreakIterator (complex/dictionary.rs):
-// greedy longest-prefix match, backtracking on a failed extension, gated on
-// grapheme boundaries. The trie is ICU4C's BytesTrie (bytestrie.cpp/.h,
+// The walk is ICU4C's Thai/Lao/Burmese/Khmer break engines (dictbe.cpp,
+// vendor/icu4c): up to three dictionary words of lookahead, a resync scan
+// past non-words, no break before a combining mark. The trie is ICU4C's BytesTrie (bytestrie.cpp/.h,
 // vendor/icu4c), the format of ICU's thai/lao/khmer/burmese .dict files;
 // codepoints enter through BytesDictionaryMatcher::transform
 // (dictionarydata.cpp). Values are skipped, never decoded.
@@ -1383,80 +1383,237 @@ pub fn dictionaryScriptOf(codepoint: u21) ?DictionaryScript {
     return switch (codepoint) {
         0x0E00...0x0E7F => .thai,
         0x0E80...0x0EFF => .lao,
-        0x1000...0x109F => .myanmar,
+        0x1000...0x109F, 0xA9E0...0xA9FF, 0xAA60...0xAA7F => .myanmar,
         0x1780...0x17FF => .khmer,
         else => null,
     };
 }
 
-// Greedy longest-dictionary-word-match forward walk (ported from
-// icu_segmenter's DictionaryBreakIterator::next, see module doc comment
-// above). Unlike icu4x's incrementally-advanced grapheme_iter (an
-// optimization needed because their trie walks over lazily-decoded
-// UTF-8/16 code units), this operates on an already-decoded `[]const u21`,
-// so the grapheme-boundary gate is just a direct `isGraphemeBreakBefore`
-// call per candidate match end — no iterator-cloning/rewinding needed to
-// keep it in sync with trie backtracking.
+const dictionary_lookahead = 3;
+const dictionary_root_combine_threshold = 3;
+const dictionary_prefix_combine_threshold = 3;
+const thai_paiyannoi: u21 = 0x0E2F;
+const thai_maiyamok: u21 = 0x0E46;
+
+// ICU4C dictbe.cpp's PossibleWord: the dictionary words starting at one
+// text offset, longest first, with a marked preferred candidate.
+const PossibleWord = struct {
+    count: usize = 0,
+    longest_prefix: usize = 0,
+    offset: ?usize = null,
+    mark: usize = 0,
+    current: usize = 0,
+    lengths: [20]usize = undefined,
+
+    fn candidates(self: *PossibleWord, iterator: *DictionaryBreakIterator) usize {
+        const start = iterator.pos;
+        if (self.offset != start) {
+            self.offset = start;
+            self.matchDictionary(iterator.trie, iterator.text[start..]);
+        }
+        if (self.count > 0) iterator.pos = start + self.lengths[self.count - 1];
+        self.current = self.count -| 1;
+        self.mark = self.current;
+        return self.count;
+    }
+
+    // BytesDictionaryMatcher::matches (dictionarydata.cpp).
+    fn matchDictionary(self: *PossibleWord, trie: WordDictionaries.Trie, text: []const u21) void {
+        var trie_iterator: BytesTrieIterator = .{ .bytes = trie.data, .offset_base = trie.offset_base };
+        self.count = 0;
+        var matched: usize = 0;
+        for (text) |codepoint| {
+            const result = trie_iterator.next32(codepoint);
+            matched += 1;
+            switch (result) {
+                .intermediate, .final_value => {
+                    if (self.count < self.lengths.len) {
+                        self.lengths[self.count] = matched;
+                        self.count += 1;
+                    }
+                    if (result == .final_value) break;
+                },
+                .no_match => break,
+                .no_value => {},
+            }
+        }
+        self.longest_prefix = matched;
+    }
+
+    fn acceptMarked(self: *PossibleWord, iterator: *DictionaryBreakIterator) usize {
+        iterator.pos = self.offset.? + self.lengths[self.mark];
+        return self.lengths[self.mark];
+    }
+
+    fn backUp(self: *PossibleWord, iterator: *DictionaryBreakIterator) bool {
+        if (self.current == 0) return false;
+        self.current -= 1;
+        iterator.pos = self.offset.? + self.lengths[self.current];
+        return true;
+    }
+
+    fn markCurrent(self: *PossibleWord) void {
+        self.mark = self.current;
+    }
+};
+
+// One maximal run of a script's SA characters, split into words by
+// ICU4C's divideUpDictionaryRange. The four engines share the algorithm;
+// they differ in the begin/end-of-word sets, Thai's longer minimum span
+// and Thai's PAIYANNOI/MAIYAMOK suffix handling.
 pub const DictionaryBreakIterator = struct {
     trie: WordDictionaries.Trie,
+    script: DictionaryScript,
     text: []const u21,
     pos: usize = 0,
+    words: [dictionary_lookahead]PossibleWord = @splat(.{}),
+    words_found: usize = 0,
 
-    pub fn init(trie: WordDictionaries.Trie, text: []const u21) DictionaryBreakIterator {
-        return .{ .trie = trie, .text = text };
+    pub fn init(trie: WordDictionaries.Trie, script: DictionaryScript, text: []const u21) DictionaryBreakIterator {
+        const minimum_span: usize = if (script == .thai) 5 else 4;
+        return .{ .trie = trie, .script = script, .text = text, .pos = if (text.len < minimum_span) text.len else 0 };
+    }
+
+    fn canEndWord(self: *const DictionaryBreakIterator, codepoint: u21) bool {
+        return switch (self.script) {
+            .thai => !(codepoint == 0x0E31 or (codepoint >= 0x0E40 and codepoint <= 0x0E44)),
+            .lao => !(codepoint >= 0x0EC0 and codepoint <= 0x0EC4),
+            .myanmar => true,
+            .khmer => codepoint != 0x17D2,
+        };
+    }
+
+    fn canBeginWord(self: *const DictionaryBreakIterator, codepoint: u21) bool {
+        return switch (self.script) {
+            .thai => (codepoint >= 0x0E01 and codepoint <= 0x0E2E) or (codepoint >= 0x0E40 and codepoint <= 0x0E44),
+            .lao => (codepoint >= 0x0E81 and codepoint <= 0x0EAE) or (codepoint >= 0x0EDC and codepoint <= 0x0EDD) or
+                (codepoint >= 0x0EC0 and codepoint <= 0x0EC4),
+            .myanmar => codepoint >= 0x1000 and codepoint <= 0x102A,
+            .khmer => codepoint >= 0x1780 and codepoint <= 0x17B3,
+        };
+    }
+
+    fn isThaiSuffix(codepoint: u21) bool {
+        return codepoint == thai_paiyannoi or codepoint == thai_maiyamok;
+    }
+
+    fn word(self: *DictionaryBreakIterator, ahead: usize) *PossibleWord {
+        return &self.words[(self.words_found + ahead) % dictionary_lookahead];
     }
 
     // Returns the next word-break position (a codepoint index into `text`),
-    // or null once the whole input has been consumed.
+    // or null once the run is consumed; the run's own end is never returned.
     pub fn next(self: *DictionaryBreakIterator) ?usize {
-        if (self.pos >= self.text.len) return null;
+        const end = self.text.len;
+        while (self.pos < end) {
+            const current = self.pos;
+            var word_length: usize = 0;
+            var codepoint_word_length: usize = 0;
 
-        var iter: BytesTrieIterator = .{ .bytes = self.trie.data, .offset_base = self.trie.offset_base };
-        var intermediate_end: ?usize = null;
-        var saw_prefix_only = false;
-
-        var i = self.pos;
-        while (i < self.text.len) : (i += 1) {
-            switch (iter.next32(self.text[i])) {
-                .final_value => {
-                    self.pos = i + 1;
-                    return self.pos;
-                },
-                .intermediate => {
-                    const end = i + 1;
-                    if (end < self.text.len and !isGraphemeBreakBefore(self.text, end)) continue;
-                    intermediate_end = end;
-                },
-                .no_match => {
-                    const end = intermediate_end orelse i + 1;
-                    self.pos = end;
-                    return end;
-                },
-                .no_value => saw_prefix_only = true,
+            const candidate_count = self.word(0).candidates(self);
+            if (candidate_count == 1) {
+                word_length = self.word(0).acceptMarked(self);
+                codepoint_word_length = word_length;
+                self.words_found += 1;
+            } else if (candidate_count > 1) {
+                found_best: {
+                    if (self.pos >= end) break :found_best;
+                    while (true) {
+                        if (self.word(1).candidates(self) > 0) {
+                            self.word(0).markCurrent();
+                            if (self.pos >= end) break :found_best;
+                            while (true) {
+                                if (self.word(2).candidates(self) > 0) {
+                                    self.word(0).markCurrent();
+                                    break :found_best;
+                                }
+                                if (!self.word(1).backUp(self)) break;
+                            }
+                        }
+                        if (!self.word(0).backUp(self)) break;
+                    }
+                }
+                word_length = self.word(0).acceptMarked(self);
+                codepoint_word_length = word_length;
+                self.words_found += 1;
             }
-        }
 
-        if (intermediate_end) |end| {
-            self.pos = end;
-            return end;
-        }
-        if (saw_prefix_only) {
-            self.pos = self.text.len;
-            return self.pos;
+            // Not followed by a dictionary word: scan forward for a
+            // plausible word start and fold the skipped text into this word.
+            if (self.pos < end and codepoint_word_length < dictionary_root_combine_threshold) {
+                if (self.word(0).candidates(self) == 0 and
+                    (word_length == 0 or self.word(0).longest_prefix < dictionary_prefix_combine_threshold))
+                {
+                    var remaining = end - (current + word_length);
+                    var skipped: usize = 0;
+                    while (true) {
+                        const previous_codepoint = self.text[self.pos];
+                        self.pos += 1;
+                        skipped += 1;
+                        remaining -= 1;
+                        if (remaining == 0) break;
+                        if (self.canEndWord(previous_codepoint) and self.canBeginWord(self.text[self.pos])) {
+                            const next_word_count = self.word(1).candidates(self);
+                            self.pos = current + word_length + skipped;
+                            if (next_word_count > 0) break;
+                        }
+                    }
+                    if (word_length == 0) self.words_found += 1;
+                    word_length += skipped;
+                } else {
+                    self.pos = current + word_length;
+                }
+            }
+
+            while (self.pos < end and isUnicodeMark(self.text[self.pos])) {
+                self.pos += 1;
+                word_length += 1;
+            }
+
+            if (self.script == .thai and self.pos < end and word_length > 0) {
+                if (self.word(0).candidates(self) == 0 and isThaiSuffix(self.text[self.pos])) {
+                    var suffix = self.text[self.pos];
+                    if (suffix == thai_paiyannoi and !isThaiSuffix(self.text[self.pos - 1])) {
+                        self.pos += 1;
+                        word_length += 1;
+                        suffix = if (self.pos < end) self.text[self.pos] else 0;
+                    }
+                    if (suffix == thai_maiyamok and self.text[self.pos - 1] != thai_maiyamok) {
+                        self.pos += 1;
+                        word_length += 1;
+                    }
+                } else {
+                    self.pos = current + word_length;
+                }
+            }
+
+            if (word_length > 0) {
+                const word_end = current + word_length;
+                if (word_end >= end) {
+                    self.pos = end;
+                    return null;
+                }
+                return word_end;
+            }
         }
         return null;
     }
 };
 
+// ICU's engine range: [[:Script:]&[:LineBreak=SA:]].
+fn isDictionaryRunCharacter(codepoint: u21, script: DictionaryScript) bool {
+    return dictionaryScriptOf(codepoint) == script and LineBreakClass.of(codepoint) == .sa;
+}
+
 fn dictionaryRunStart(text: []const u21, i: usize, script: DictionaryScript) usize {
     var k = i;
-    while (k > 0 and dictionaryScriptOf(text[k - 1]) == script) : (k -= 1) {}
+    while (k > 0 and isDictionaryRunCharacter(text[k - 1], script)) : (k -= 1) {}
     return k;
 }
 
 fn dictionaryRunEnd(text: []const u21, i: usize, script: DictionaryScript) usize {
     var k = i;
-    while (k < text.len and dictionaryScriptOf(text[k]) == script) : (k += 1) {}
+    while (k < text.len and isDictionaryRunCharacter(text[k], script)) : (k += 1) {}
     return k;
 }
 
@@ -1859,7 +2016,7 @@ pub const LineBreakIterator = struct {
         if (i <= self.dictionary_run_start or i >= self.dictionary_run_end) {
             self.dictionary_run_start = dictionaryRunStart(self.text, i, script);
             self.dictionary_run_end = dictionaryRunEnd(self.text, i, script);
-            self.dictionary_breaks = .init(trie, self.text[self.dictionary_run_start..self.dictionary_run_end]);
+            self.dictionary_breaks = .init(trie, script, self.text[self.dictionary_run_start..self.dictionary_run_end]);
             self.dictionary_next_break = self.dictionary_breaks.next();
         }
         while (self.dictionary_next_break) |brk| {
