@@ -53,10 +53,7 @@ pub const BitReader = struct {
     }
 
     fn load64LE(input: []const u8, next_in: u32) u64 {
-        const i: usize = next_in;
-        var v: u64 = 0;
-        inline for (0..8) |k| v |= @as(u64, input[i + k]) << (8 * k);
-        return v;
+        return std.mem.readInt(u64, input[next_in..][0..8], .little);
     }
 
     // Guarantees at least n_bits valid without knowing n_bits at comptime.
@@ -98,8 +95,26 @@ pub const BitReader = struct {
         }
     }
 
-    fn fillBitWindowConst(self: *BitReader, comptime n_bits: u32, input: []const u8) void {
-        self.fillBitWindow(n_bits, input);
+    // BrotliFillBitWindow with a constant n_bits: only the branch for that
+    // width, so the hot symbol reads inline to one compare.
+    inline fn fillBitWindowConst(self: *BitReader, comptime n_bits: u32, input: []const u8) void {
+        if (n_bits <= 8) {
+            if (self.bit_pos < 56 or self.next_in + 8 > input.len) return;
+            self.val >>= 56;
+            self.bit_pos ^= 56;
+            self.val |= load64LE(input, self.next_in) << 8;
+            self.avail_in -%= 7;
+            self.next_in += 7;
+        } else if (n_bits <= 16) {
+            if (self.bit_pos < 48 or self.next_in + 8 > input.len) return;
+            self.val >>= 48;
+            self.bit_pos ^= 48;
+            self.val |= load64LE(input, self.next_in) << 16;
+            self.avail_in -%= 6;
+            self.next_in += 6;
+        } else {
+            self.fillBitWindow(n_bits, input);
+        }
     }
 
     // Guarantees only 16 bits, reading at most 4 bytes of input.

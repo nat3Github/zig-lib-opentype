@@ -469,12 +469,6 @@ const Decoder = struct {
         self.dist_htree_index = 0;
         self.context_lookup = context_mod.context_lookup[0][0..];
     }
-
-    fn emitLiteral(self: *Decoder, byte: u8) Error!void {
-        if (self.pos >= self.output.len) return error.Corrupt;
-        self.output[self.pos] = byte;
-        self.pos += 1;
-    }
 };
 
 fn detectTrivialLiteralBlockTypes(dec: *Decoder) void {
@@ -615,29 +609,33 @@ fn processCommands(
 
         if (insert_length != 0) {
             dec.meta_block_remaining_len -= insert_length;
+            // Locals: stores into `output` may alias `dec`, which would
+            // force a reload of every field per literal.
+            const output = dec.output;
+            var pos = dec.pos;
+            if (pos + @as(usize, @intCast(insert_length)) > output.len) return error.Corrupt;
+            var p1: usize = if (pos >= 1) output[pos - 1] else 0;
+            var p2: usize = if (pos >= 2) output[pos - 2] else 0;
             var i: i32 = insert_length;
             while (i > 0) : (i -= 1) {
                 if (dec.block_length[0] == 0) {
                     try decodeBlockTypeAndLength(dec, block_type_trees, block_len_trees, br, input, 0);
                     prepareLiteralDecoding(dec);
                 }
-                var literal: u8 = undefined;
-                if (dec.trivial_literal_context) {
-                    const tree = literal_group.tree(dec.literal_htree_index);
-                    literal = @intCast(readSymbol(tree, br, input));
-                } else {
-                    const p1: usize = if (dec.pos >= 1) dec.output[dec.pos - 1] else 0;
-                    const p2: usize = if (dec.pos >= 2) dec.output[dec.pos - 2] else 0;
+                const tree_index = if (dec.trivial_literal_context) dec.literal_htree_index else blk: {
                     const context: usize = dec.context_lookup[p1] | dec.context_lookup[p2 + 256];
                     if (dec.context_map_slice_index + context >= dec.context_map.len) return error.Corrupt;
-                    const tree_idx = dec.context_map[dec.context_map_slice_index + context];
-                    const tree = literal_group.tree(tree_idx);
-                    literal = @intCast(readSymbol(tree, br, input));
-                }
-                try dec.emitLiteral(literal);
+                    break :blk dec.context_map[dec.context_map_slice_index + context];
+                };
+                const literal: u8 = @intCast(readSymbol(literal_group.tree(tree_index), br, input));
+                output[pos] = literal;
+                pos += 1;
+                p2 = p1;
+                p1 = literal;
                 if (dec.block_length[0] == 0) return error.Corrupt;
                 dec.block_length[0] -= 1;
             }
+            dec.pos = pos;
             if (dec.meta_block_remaining_len <= 0) return;
         }
 
@@ -697,11 +695,19 @@ fn processCommands(
             if (dec.distance_code <= 0 or @as(usize, @intCast(dec.distance_code)) > dec.pos) return error.Corrupt;
             const dist: usize = @intCast(dec.distance_code);
             if (dec.pos + n > dec.output.len) return error.Corrupt;
-            var k: usize = 0;
-            while (k < n) : (k += 1) {
-                dec.output[dec.pos] = dec.output[dec.pos - dist];
-                dec.pos += 1;
+            // Overlapping copy as non-overlapping chunks: after each chunk
+            // the copied region repeats with twice the period.
+            const output = dec.output;
+            const pos = dec.pos;
+            var copied: usize = 0;
+            var period = dist;
+            while (copied < n) {
+                const chunk = @min(period, n - copied);
+                @memcpy(output[pos + copied ..][0..chunk], output[pos + copied - period ..][0..chunk]);
+                copied += chunk;
+                period *= 2;
             }
+            dec.pos = pos + n;
         }
 
         if (dec.meta_block_remaining_len <= 0) return;
