@@ -593,9 +593,14 @@ fn processCommands(
     literal_group: TreeGroup,
     insert_copy_group: TreeGroup,
     distance_group: TreeGroup,
-    br: *BitReader,
+    br_state: *BitReader,
     input: []const u8,
 ) Error!void {
+    // Local copy: u8 stores into the output may alias br_state, which would
+    // force a reload of the bit window per literal.
+    var br_local = br_state.*;
+    defer br_state.* = br_local;
+    const br = &br_local;
     while (true) {
         if (dec.block_length[1] == 0) {
             try decodeBlockTypeAndLength(dec, block_type_trees, block_len_trees, br, input, 1);
@@ -614,25 +619,38 @@ fn processCommands(
             if (pos + @as(usize, @intCast(insert_length)) > output.len) return error.Corrupt;
             var p1: usize = if (pos >= 1) output[pos - 1] else 0;
             var p2: usize = if (pos >= 2) output[pos - 2] else 0;
-            var i: i32 = insert_length;
-            while (i > 0) : (i -= 1) {
-                if (dec.block_length[0] == 0) {
+            const end = pos + @as(usize, @intCast(insert_length));
+            var block_length = dec.block_length[0];
+            while (pos < end) {
+                if (block_length == 0) {
                     try decodeBlockTypeAndLength(dec, block_type_trees, block_len_trees, br, input, 0);
                     prepareLiteralDecoding(dec);
+                    block_length = dec.block_length[0];
+                    if (block_length == 0) return error.Corrupt;
                 }
-                const tree_index = if (dec.trivial_literal_context) dec.literal_htree_index else blk: {
-                    const context: usize = dec.context_lookup[p1] | dec.context_lookup[p2 + 256];
-                    if (dec.context_map_slice_index + context >= dec.context_map.len) return error.Corrupt;
-                    break :blk dec.context_map[dec.context_map_slice_index + context];
-                };
-                const literal: u8 = @intCast(readSymbol(literal_group.tree(tree_index), br, input));
-                output[pos] = literal;
-                pos += 1;
-                p2 = p1;
-                p1 = literal;
-                if (dec.block_length[0] == 0) return error.Corrupt;
-                dec.block_length[0] -= 1;
+                const run_end = pos + @min(block_length, end - pos);
+                block_length -= @intCast(run_end - pos);
+                if (dec.trivial_literal_context) {
+                    const tree = literal_group.tree(dec.literal_htree_index);
+                    while (pos < run_end) : (pos += 1) {
+                        output[pos] = @intCast(readSymbol(tree, br, input));
+                    }
+                    p1 = output[pos - 1];
+                    p2 = if (pos >= 2) output[pos - 2] else 0;
+                } else {
+                    const lookup = dec.context_lookup;
+                    const context_map = dec.context_map[dec.context_map_slice_index..];
+                    if (context_map.len < 64) return error.Corrupt;
+                    while (pos < run_end) : (pos += 1) {
+                        const context: usize = (lookup[p1] | lookup[p2 + 256]) & 63;
+                        const literal: u8 = @intCast(readSymbol(literal_group.tree(context_map[context]), br, input));
+                        output[pos] = literal;
+                        p2 = p1;
+                        p1 = literal;
+                    }
+                }
             }
+            dec.block_length[0] = block_length;
             dec.pos = pos;
             if (dec.meta_block_remaining_len <= 0) return;
         }
