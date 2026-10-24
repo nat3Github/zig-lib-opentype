@@ -1523,6 +1523,7 @@ pub const LineBreakClass = enum {
     xx,
 
     pub fn of(codepoint: u21) LineBreakClass {
+        if (codepoint <= 0xFFFF) return @fromBackingInt(@intCast(tables.line_break_class_bmp_blocks[@as(usize, tables.line_break_class_bmp_index[codepoint >> 6]) * 64 + (codepoint & 63)]));
         const class = packedLookup(&tables.line_break_class_ranges, codepoint);
         if (class == no_class) return .xx;
         return @fromBackingInt(@intCast(class));
@@ -1578,6 +1579,12 @@ fn lb1ResolveForLb25(codepoint: u21) LineBreakClass {
         .cj => .ns,
         else => |c| c,
     };
+}
+
+fn resolvesToAlUnderLb1(class: u8) bool {
+    return class == @backingInt(LineBreakClass.al) or class == @backingInt(LineBreakClass.ai) or
+        class == @backingInt(LineBreakClass.sg) or class == @backingInt(LineBreakClass.xx) or
+        class == @backingInt(LineBreakClass.sa);
 }
 
 const lb9_no_attach = [_]LineBreakClass{ .bk, .cr, .lf, .nl, .sp, .zw };
@@ -1682,7 +1689,6 @@ fn isLb20aWordStartContext(class: LineBreakClass) bool {
 
 fn lb20aNoBreakAfterWordInitialHyphen(text: []const u21, boundary_index: usize) bool {
     if (boundary_index == 0) return false;
-    if (lb1ResolveForLb25(text[boundary_index]) != .al) return false;
     // Skip back over any CM/ZWJ run attached to the hyphen (LB9/10) — the
     // hyphen itself, not a combining mark riding on it, is what LB20a's
     // pattern actually matches against.
@@ -1991,7 +1997,7 @@ pub const LineBreakIterator = struct {
             { // LB25
                 is_break = !lb25Prohibited(self.text, boundary_index);
                 is_mandatory = false;
-            } else if (lb1ResolveForLb25(self.text[boundary_index]) == .al and
+            } else if (resolvesToAlUnderLb1(raw_class) and
                 lb20aNoBreakAfterWordInitialHyphen(self.text, boundary_index))
             { // LB20a
                 is_break = false;

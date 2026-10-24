@@ -4,7 +4,7 @@ const Allocator = std.mem.Allocator;
 const build_options = @import("build_options");
 pub const png = @import("png.zig");
 pub const PngDecodeError = png.DecodeError;
-const woff2 = if (build_options.woff2) @import("woff2/woff2.zig") else struct {};
+pub const woff2 = if (build_options.woff2) @import("woff2/woff2.zig") else struct {};
 
 test {
     if (build_options.woff2) _ = woff2;
