@@ -1460,23 +1460,6 @@ fn dictionaryRunEnd(text: []const u21, i: usize, script: DictionaryScript) usize
     return k;
 }
 
-// Whether `i` is one of the dictionary's word-break positions within the
-// maximal same-script run containing it. O(run length) per call (the run
-// is re-walked from its start every time) — consistent with this file's
-// existing per-boundary local-scan style (e.g. numberRunEndsAt); revisit
-// only if profiling shows this matters for very long CJK/SEA-script runs.
-fn isDictionaryWordBoundary(text: []const u21, i: usize, script: DictionaryScript, trie: WordDictionaries.Trie) bool {
-    const start = dictionaryRunStart(text, i, script);
-    const end = dictionaryRunEnd(text, i, script);
-    var iter = DictionaryBreakIterator.init(trie, text[start..end]);
-    while (iter.next()) |brk| {
-        const abs = start + brk;
-        if (abs == i) return true;
-        if (abs > i) return false;
-    }
-    return false;
-}
-
 pub const LineBreakClass = enum {
     bk,
     cr,
@@ -1861,9 +1844,30 @@ pub const LineBreakIterator = struct {
     /// CSS `word-break` mode. Default `.normal` is a no-op.
     word_break: WordBreakMode = .normal,
     word_dictionaries: WordDictionaries = .embedded,
+    dictionary_run_start: usize = 0,
+    dictionary_run_end: usize = 0,
+    dictionary_breaks: DictionaryBreakIterator = undefined,
+    dictionary_next_break: ?usize = null,
 
     pub fn init(text: []const u21) LineBreakIterator {
         return .{ .text = text };
+    }
+
+    // Boundaries arrive in increasing order, so one dictionary walk per
+    // maximal same-script run serves every boundary inside it.
+    fn isDictionaryWordBoundary(self: *LineBreakIterator, i: usize, script: DictionaryScript, trie: WordDictionaries.Trie) bool {
+        if (i <= self.dictionary_run_start or i >= self.dictionary_run_end) {
+            self.dictionary_run_start = dictionaryRunStart(self.text, i, script);
+            self.dictionary_run_end = dictionaryRunEnd(self.text, i, script);
+            self.dictionary_breaks = .init(trie, self.text[self.dictionary_run_start..self.dictionary_run_end]);
+            self.dictionary_next_break = self.dictionary_breaks.next();
+        }
+        while (self.dictionary_next_break) |brk| {
+            const absolute = self.dictionary_run_start + brk;
+            if (absolute >= i) return absolute == i;
+            self.dictionary_next_break = self.dictionary_breaks.next();
+        }
+        return false;
     }
 
     pub fn next(self: *LineBreakIterator) ?LineBreakBoundary {
@@ -2038,7 +2042,7 @@ pub const LineBreakIterator = struct {
                 if (dictionaryScriptOf(self.text[boundary_index])) |script| {
                     if (dictionaryScriptOf(self.text[boundary_index - 1]) == script) {
                         if (self.word_dictionaries.forScript(script)) |trie|
-                            is_break = isDictionaryWordBoundary(self.text, boundary_index, script, trie);
+                            is_break = self.isDictionaryWordBoundary(boundary_index, script, trie);
                     }
                 }
             }
