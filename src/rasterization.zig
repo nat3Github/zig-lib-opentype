@@ -634,6 +634,19 @@ fn resizeImageBilinear(alloc: Allocator, src: parsing.png.Image, new_width: u32,
     const src_w_max: i32 = @as(i32, @intCast(src.width)) - 1;
     const src_h_max: i32 = @as(i32, @intCast(src.height)) - 1;
 
+    const Column = struct { x0: usize, x1: usize, wx: f32 };
+    const columns = try alloc.alloc(Column, new_width);
+    defer alloc.free(columns);
+    for (columns, 0..) |*column, dx| {
+        const sx_f = (@as(f32, @floatFromInt(dx)) + 0.5) * src_w_f / dst_w_f - 0.5;
+        const sx0f = @floor(sx_f);
+        column.* = .{
+            .x0 = @intCast(std.math.clamp(@as(i32, @intFromFloat(sx0f)), 0, src_w_max)),
+            .x1 = @intCast(std.math.clamp(@as(i32, @intFromFloat(sx0f)) + 1, 0, src_w_max)),
+            .wx = sx_f - sx0f,
+        };
+    }
+
     var dy: u32 = 0;
     while (dy < new_height) : (dy += 1) {
         const sy_f = (@as(f32, @floatFromInt(dy)) + 0.5) * src_h_f / dst_h_f - 0.5;
@@ -641,20 +654,17 @@ fn resizeImageBilinear(alloc: Allocator, src: parsing.png.Image, new_width: u32,
         const wy = sy_f - sy0f;
         const sy0: usize = @intCast(std.math.clamp(@as(i32, @intFromFloat(sy0f)), 0, src_h_max));
         const sy1: usize = @intCast(std.math.clamp(@as(i32, @intFromFloat(sy0f)) + 1, 0, src_h_max));
+        const row0 = src.pixels[sy0 * src.width * 4 ..];
+        const row1 = src.pixels[sy1 * src.width * 4 ..];
+        const out_row = pixels[@as(usize, dy) * new_width * 4 ..];
 
-        var dx: u32 = 0;
-        while (dx < new_width) : (dx += 1) {
-            const sx_f = (@as(f32, @floatFromInt(dx)) + 0.5) * src_w_f / dst_w_f - 0.5;
-            const sx0f = @floor(sx_f);
-            const wx = sx_f - sx0f;
-            const sx0: usize = @intCast(std.math.clamp(@as(i32, @intFromFloat(sx0f)), 0, src_w_max));
-            const sx1: usize = @intCast(std.math.clamp(@as(i32, @intFromFloat(sx0f)) + 1, 0, src_w_max));
-
-            const p00 = src.pixels[(sy0 * src.width + sx0) * 4 ..][0..4];
-            const p10 = src.pixels[(sy0 * src.width + sx1) * 4 ..][0..4];
-            const p01 = src.pixels[(sy1 * src.width + sx0) * 4 ..][0..4];
-            const p11 = src.pixels[(sy1 * src.width + sx1) * 4 ..][0..4];
-            const out = pixels[(dy * new_width + dx) * 4 ..][0..4];
+        for (columns, 0..) |column, dx| {
+            const wx = column.wx;
+            const p00 = row0[column.x0 * 4 ..][0..4];
+            const p10 = row0[column.x1 * 4 ..][0..4];
+            const p01 = row1[column.x0 * 4 ..][0..4];
+            const p11 = row1[column.x1 * 4 ..][0..4];
+            const out = out_row[dx * 4 ..][0..4];
             inline for (0..4) |c| {
                 const top_v = @as(f32, @floatFromInt(p00[c])) * (1 - wx) + @as(f32, @floatFromInt(p10[c])) * wx;
                 const bot_v = @as(f32, @floatFromInt(p01[c])) * (1 - wx) + @as(f32, @floatFromInt(p11[c])) * wx;
