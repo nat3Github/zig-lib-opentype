@@ -262,6 +262,14 @@ pub fn scaleCvtFwordTableToF26Dot6Pixels(alloc: Allocator, cvt_data: []const u8,
     return out;
 }
 
+pub const VerticalMetrics = struct {
+    vmtx_data: []const u8 = &.{},
+    number_of_v_metrics: u16 = 0,
+    /// `TT_Get_VMetrics` without `vhea`: OS/2 typo metrics, else `hhea`.
+    fallback_ascender: i16 = 0,
+    fallback_descender: i16 = 0,
+};
+
 fn phantomOrusPositions(bounds: parsing.Table.glyf.HeaderBounds, h_metric: parsing.Table.hmtx.Metric, v_metric: parsing.Table.vmtx.Metric) [4]hinting.Point {
     const pp1x: i32 = @as(i32, bounds.x_min) - h_metric.left_side_bearing;
     return .{
@@ -272,16 +280,20 @@ fn phantomOrusPositions(bounds: parsing.Table.glyf.HeaderBounds, h_metric: parsi
     };
 }
 
-fn scaleAndRoundPhantomToF26Dot6Pixels(phantom_orus: [4]hinting.Point, scale: i32, phase: SubpixelOffset) [4]hinting.Point {
+fn scalePhantomToF26Dot6Pixels(phantom_orus: [4]hinting.Point, scale: i32, phase: SubpixelOffset) [4]hinting.Point {
     var cur: [4]hinting.Point = undefined;
     for (phantom_orus, 0..) |p, k| {
         cur[k] = .{ .x = common.ftMulFix(p.x, scale) + phase.x, .y = common.ftMulFix(p.y, scale) + phase.y };
     }
-    cur[0].x = common.ftPixRound(cur[0].x);
-    cur[1].x = common.ftPixRound(cur[1].x);
-    cur[2].y = common.ftPixRound(cur[2].y);
-    cur[3].y = common.ftPixRound(cur[3].y);
     return cur;
+}
+
+/// `TT_Hint_Glyph` rounds only `cur`; `org` keeps the unrounded phantoms.
+fn roundPhantoms(phantoms: *[4]hinting.Point) void {
+    phantoms[0].x = common.ftPixRound(phantoms[0].x);
+    phantoms[1].x = common.ftPixRound(phantoms[1].x);
+    phantoms[2].y = common.ftPixRound(phantoms[2].y);
+    phantoms[3].y = common.ftPixRound(phantoms[3].y);
 }
 
 /// `tt_size_init_bytecode`'s per-size twilight zone. `declared_points` is
@@ -338,8 +350,7 @@ fn hintGlyphComponentRek(
     index_to_loc_format: i16,
     hmtx_data: []const u8,
     number_of_h_metrics: u16,
-    vmtx_data: []const u8,
-    number_of_v_metrics: u16,
+    vertical: VerticalMetrics,
     glyph_id: u16,
     scale: i32,
     phase: SubpixelOffset,
@@ -356,12 +367,15 @@ fn hintGlyphComponentRek(
     const bounds = (try parsing.Table.glyf.headerBounds(glyf_data, loca_data, index_to_loc_format, glyph_id)) orelse
         return error.InvalidTableFormat;
     const h_metric = parsing.Table.hmtx.metricForGlyph(hmtx_data, glyph_id, number_of_h_metrics);
-    const v_metric = if (vmtx_data.len != 0)
-        parsing.Table.vmtx.metricForGlyph(vmtx_data, glyph_id, number_of_v_metrics)
+    const v_metric = if (vertical.number_of_v_metrics != 0)
+        parsing.Table.vmtx.metricForGlyph(vertical.vmtx_data, glyph_id, vertical.number_of_v_metrics)
     else
-        parsing.Table.vmtx.Metric{ .advance_height = 0, .top_side_bearing = 0 };
+        parsing.Table.vmtx.Metric{
+            .advance_height = @truncate(@abs(@as(i32, vertical.fallback_ascender) - vertical.fallback_descender)),
+            .top_side_bearing = @truncate(@as(i32, vertical.fallback_ascender) - bounds.y_max),
+        };
     const phantom_orus = phantomOrusPositions(bounds, h_metric, v_metric);
-    const phantoms = scaleAndRoundPhantomToF26Dot6Pixels(phantom_orus, scale, phase);
+    const phantoms = scalePhantomToF26Dot6Pixels(phantom_orus, scale, phase);
 
     switch (glyph_data) {
         .empty => unreachable,
@@ -383,12 +397,15 @@ fn hintGlyphComponentRek(
             @memset(tags[n_real..], 0);
 
             // `TT_Hint_Glyph` with `n_ins == 0` leaves the scaled points as they are.
-            if (outline.instructions.len != 0) {
+            if (outline.instructions.len == 0) {
+                roundPhantoms(cur[n_real..][0..4]);
+            } else {
                 const org_and_orus = try scratch_allocator.alloc(hinting.Point, n_total * 2);
                 defer scratch_allocator.free(org_and_orus);
                 const org = org_and_orus[0..n_total];
                 const orus = org_and_orus[n_total..];
                 @memcpy(org, cur);
+                roundPhantoms(cur[n_real..][0..4]);
                 for (outline.points, orus[0..n_real]) |pt, *orus_point| orus_point.* = .{ .x = pt.x, .y = pt.y };
                 orus[n_real..][0..4].* = phantom_orus;
 
@@ -430,8 +447,7 @@ fn hintGlyphComponentRek(
                     index_to_loc_format,
                     hmtx_data,
                     number_of_h_metrics,
-                    vmtx_data,
-                    number_of_v_metrics,
+                    vertical,
                     c.glyph_index,
                     scale,
                     phase,
@@ -447,9 +463,11 @@ fn hintGlyphComponentRek(
                     const yx: i32 = @intFromFloat(@round(c.yx * 65536.0));
                     const yy: i32 = @intFromFloat(@round(c.yy * 65536.0));
                     for (hinted.points.items[child_base..]) |*p| {
+                        // Copy first: a struct literal assigned to `p.*` writes `.x` before `.y` reads it.
+                        const q = p.*;
                         p.* = .{
-                            .x = common.ftMulFix(p.x, xx) + common.ftMulFix(p.y, xy),
-                            .y = common.ftMulFix(p.x, yx) + common.ftMulFix(p.y, yy),
+                            .x = common.ftMulFix(q.x, xx) + common.ftMulFix(q.y, xy),
+                            .y = common.ftMulFix(q.x, yx) + common.ftMulFix(q.y, yy),
                         };
                     }
                 }
@@ -483,33 +501,26 @@ fn hintGlyphComponentRek(
             const cur = hinted.points.items[point_base..];
 
             // `TT_Hint_Glyph`'s undocumented composite special-case:
-            // `org`/`orus` are just a copy of the already-hinted `cur`
-            // (there's no font-unit space left to refer back to at this
-            // point), and `interp.scale` is forced to identity for the
-            // duration of this run so opcodes that rescale an
-            // org/orus-derived distance by it (e.g. `SDPVTL`) leave
-            // pixel-space distances unchanged.
+            // `org`/`orus` are a copy of the already-hinted `cur`; the
+            // interpreter reads `orus` at identity scale for composites.
             const org_and_orus = try scratch_allocator.alloc(hinting.Point, n_total * 2);
             defer scratch_allocator.free(org_and_orus);
             const org = org_and_orus[0..n_total];
             const orus = org_and_orus[n_total..];
             @memcpy(org, cur);
             @memcpy(orus, cur);
+            roundPhantoms(cur[n_real..][0..4]);
             // Tag edits (FLIPPT and friends) from a composite program don't
             // reach the outline; only the moved points do.
             const zone_tags = try scratch_allocator.alloc(u8, n_total);
             defer scratch_allocator.free(zone_tags);
-            @memcpy(zone_tags[0..n_real], hinted.tags.items[point_base..]);
+            for (zone_tags[0..n_real], hinted.tags.items[point_base..]) |*zone_tag, tag| zone_tag.* = tag & ~hinting.touch_both;
             @memset(zone_tags[n_real..], 0);
             const zone_contours = try scratch_allocator.alloc(u16, hinted.contours.items.len - contour_base);
             defer scratch_allocator.free(zone_contours);
             for (hinted.contours.items[contour_base..], zone_contours) |end_point, *zone_contour| {
                 zone_contour.* = @intCast(end_point - point_base);
             }
-
-            const saved_scale = interp.scale;
-            interp.scale = 0x10000;
-            defer interp.scale = saved_scale;
 
             try runGlyphProgramWithZeroedTwilight(interp, composite.instructions, .{
                 .n_points = @intCast(n_total),
@@ -529,8 +540,6 @@ fn hintGlyphComponentRek(
 }
 
 /// `twilight` is the size's zone from `allocTwilightZone`.
-/// `vmtx_data`/`number_of_v_metrics` may be empty/0 for fonts without
-/// vertical metrics (phantom points 3/4 then default to `{0, 0}`).
 pub fn rasterizeGlyfHinted(
     alloc: Allocator,
     output_allocator: Allocator,
@@ -541,8 +550,7 @@ pub fn rasterizeGlyfHinted(
     index_to_loc_format: i16,
     hmtx_data: []const u8,
     number_of_h_metrics: u16,
-    vmtx_data: []const u8,
-    number_of_v_metrics: u16,
+    vertical: VerticalMetrics,
     glyph_id: u16,
     phase: SubpixelOffset,
     embolden: i32,
@@ -550,6 +558,7 @@ pub fn rasterizeGlyfHinted(
     coverage_lut: ?*const [256]u8,
 ) HintError!Bitmap8bit {
     const scale = interp.scale;
+    interp.discardGlyphWrites();
 
     var hinted: HintedOutline = .{};
     defer hinted.deinit(alloc);
@@ -563,8 +572,7 @@ pub fn rasterizeGlyfHinted(
         index_to_loc_format,
         hmtx_data,
         number_of_h_metrics,
-        vmtx_data,
-        number_of_v_metrics,
+        vertical,
         glyph_id,
         scale,
         phase,

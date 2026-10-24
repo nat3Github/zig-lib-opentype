@@ -430,6 +430,18 @@ pub const Buffer = struct {
         return self.info.items.len;
     }
 
+    /// Unsplit output shares `info`, so `out_len > idx` would overwrite input
+    /// that hasn't been read yet.
+    fn assertCursorInvariants(self: *const Buffer) void {
+        std.debug.assert(self.idx <= self.info.items.len);
+        if (!self.have_output) std.debug.assert(self.out_len == 0 and !self.out_split);
+        if (self.out_split) {
+            std.debug.assert(self.out_info.items.len == self.out_len);
+        } else {
+            std.debug.assert(self.out_len <= self.idx);
+        }
+    }
+
     pub fn outLen(self: Buffer) usize {
         return self.out_len;
     }
@@ -541,6 +553,7 @@ pub const Buffer = struct {
         }
 
         self.idx += num_in;
+        self.assertCursorInvariants();
     }
 
     pub fn replaceGlyph(self: *Buffer, glyph_id: u32) !void {
@@ -557,6 +570,7 @@ pub const Buffer = struct {
         if (!try self.makeRoomFor(0, 1)) return;
         try self.outAppend(glyph_info);
         self.digest.add(glyph_info.codepoint);
+        self.assertCursorInvariants();
     }
 
     /// Rebuilds `digest` from the glyphs the buffer currently holds -- hb's
@@ -592,6 +606,7 @@ pub const Buffer = struct {
             self.out_len += 1;
         }
         self.idx += 1;
+        self.assertCursorInvariants();
     }
 
     /// Copies n glyphs at idx to output (if have_output) and advances idx.
@@ -605,6 +620,7 @@ pub const Buffer = struct {
             self.out_len += n;
         }
         self.idx += n;
+        self.assertCursorInvariants();
     }
 
     /// Advances idx without copying to output.
@@ -887,6 +903,7 @@ pub const Buffer = struct {
     pub fn moveTo(self: *Buffer, target: usize) !void {
         if (!self.have_output) {
             self.idx = target;
+            self.assertCursorInvariants();
             return;
         }
         if (!self.successful) return;
@@ -905,6 +922,7 @@ pub const Buffer = struct {
             self.out_info.shrinkRetainingCapacity(out_len - count);
             self.out_len = out_len - count;
         }
+        self.assertCursorInvariants();
     }
 
     /// Switches the buffer into output mode: subsequent next_glyph/
@@ -932,6 +950,7 @@ pub const Buffer = struct {
     /// swaps info/out_info so the output becomes the new input.
     pub fn sync(self: *Buffer) !void {
         std.debug.assert(self.have_output);
+        self.assertCursorInvariants();
         if (self.successful) {
             try self.nextGlyphs(self.info.items.len - self.idx);
             if (self.out_split) {

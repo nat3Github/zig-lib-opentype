@@ -142,8 +142,7 @@ pub const Renderer = struct {
     gvar_data: []const u8,
     hmtx_data: []const u8,
     number_of_h_metrics: u16,
-    vmtx_data: []const u8,
-    number_of_v_metrics: u16,
+    vertical: rasterization.VerticalMetrics,
     /// True when this instance is away from the font's default (i.e.
     /// `outlineVaried` is in play). TT hinting programs assume the
     /// font-unit outline they were authored against; running them on a
@@ -196,13 +195,21 @@ pub const Renderer = struct {
             }
         }
 
-        var vmtx_data: []const u8 = &.{};
-        var number_of_v_metrics: u16 = 0;
+        var vertical: rasterization.VerticalMetrics = .{};
         if (font.tableData(.{ 'v', 'm', 't', 'x' })) |vmtx_table| {
-            vmtx_data = vmtx_table;
+            vertical.vmtx_data = vmtx_table;
             if (font.tableData(.{ 'v', 'h', 'e', 'a' })) |vhea_table| {
-                number_of_v_metrics = (try parsing.Table.vhea.parse(vhea_table)).number_of_long_ver_metrics;
+                vertical.number_of_v_metrics = (try parsing.Table.vhea.parse(vhea_table)).number_of_long_ver_metrics;
             }
+        }
+        if (font.tableData(.{ 'O', 'S', '/', '2' })) |os2_table| {
+            const os2 = parsing.Table.OS2.parse(os2_table);
+            vertical.fallback_ascender = os2.typo_ascender;
+            vertical.fallback_descender = os2.typo_descender;
+        } else if (font.tableData(.{ 'h', 'h', 'e', 'a' })) |hhea_table| {
+            const hhea = try parsing.Table.hhea.parse(hhea_table);
+            vertical.fallback_ascender = hhea.ascender;
+            vertical.fallback_descender = hhea.descender;
         }
 
         var cff_context: ?*parsing.Table.cff.Context = null;
@@ -236,14 +243,13 @@ pub const Renderer = struct {
             .gvar_data = gvar_data,
             .hmtx_data = hmtx_data,
             .number_of_h_metrics = number_of_h_metrics,
-            .vmtx_data = vmtx_data,
-            .number_of_v_metrics = number_of_v_metrics,
+            .vertical = vertical,
             .vary = false,
             .glyf_interp = null,
             .glyf_twilight = null,
             .glyf_font_program = null,
             .max_twilight_points = maxp.max_twilight_points,
-            .hinting_limits = hinting.Limits.fromMaxp(.{}, maxp.max_stack_elements, maxp.max_storage, maxp.max_function_defs, maxp.max_instruction_defs),
+            .hinting_limits = hinting.Limits.fromMaxp(.{}, maxp.max_stack_elements, maxp.max_storage, maxp.max_function_defs, maxp.max_instruction_defs, maxp.num_glyphs),
         };
         // gvar/cff unwind through their own errdefers above; this covers only
         // what `setPpem` itself allocates.
@@ -307,7 +313,14 @@ pub const Renderer = struct {
             const scaled_cvt = try rasterization.scaleCvtFwordTableToF26Dot6Pixels(scratch_allocator, cvt_data, interp.scale);
             defer scratch_allocator.free(scaled_cvt);
             try interp.setCvt(scaled_cvt);
+            const twilight = self.glyf_twilight.?;
+            @memset(twilight.cur, .{});
+            @memset(twilight.org, .{});
+            @memset(twilight.tags, 0);
+            interp.twilight = twilight;
             try interp.runCvtProgram(self.font.tableData(.{ 'p', 'r', 'e', 'p' }) orelse &.{});
+            // INSTCTRL selector 1 from prep: FT loads this size unhinted.
+            if ((interp.default_gs.instruct_control & 1) != 0) self.dropGlyfHinting(state_allocator);
         } else {
             self.dropGlyfHinting(state_allocator);
         }
@@ -401,8 +414,7 @@ pub const Renderer = struct {
                     self.head.index_to_loc_format,
                     self.hmtx_data,
                     self.number_of_h_metrics,
-                    self.vmtx_data,
-                    self.number_of_v_metrics,
+                    self.vertical,
                     glyph_id,
                     phase,
                     self.embolden,

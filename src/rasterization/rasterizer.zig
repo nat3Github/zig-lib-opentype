@@ -62,6 +62,8 @@ pub const Rasterizer = struct {
             const count: usize = @intCast(raster.max_ey - raster.min_ey);
             @memset(raster.ycells[0..count], cell_null);
             raster.cell_free = pool.ptr + (count * @sizeOf(*Cell) + @sizeOf(Cell) - 1) / @sizeOf(Cell);
+            // The row-head array shares the pool; it must end before the dumpster.
+            std.debug.assert(@intFromPtr(raster.cell_free) <= @intFromPtr(cell_null));
             raster.cell = cell_null;
             raster.overflow = false;
 

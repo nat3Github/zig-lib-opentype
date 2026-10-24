@@ -119,6 +119,8 @@ pub const Limits = struct {
     max_call_depth: u32 = 64,
     max_twilight_points: u32 = 4096,
     max_instructions: u32 = 1_000_000,
+    /// `maxp.numGlyphs`; caps LOOPCALL/backward-jump budgets at 100 per glyph.
+    num_glyphs: u32 = 0xFFFF,
 
     /// FreeType's `tt_size_init_bytecode` sizing: arrays as declared in
     /// `maxp`, the stack with 50% (at least 128) slack for fonts whose
@@ -130,12 +132,15 @@ pub const Limits = struct {
         max_storage: u16,
         max_function_defs: u16,
         max_instruction_defs: u16,
+        num_glyphs: u16,
     ) Limits {
         var limits = caps;
+        limits.num_glyphs = num_glyphs;
         const stack_size = @as(u32, max_stack_elements) + @max(max_stack_elements / 2, 128);
         limits.max_stack = @min(stack_size, caps.max_stack);
         limits.max_storage = @min(max_storage, caps.max_storage);
-        limits.max_function_defs = @min(max_function_defs, caps.max_function_defs);
+        // `tt_face_load_maxp`: some fonts declare fewer FDEFs than they define.
+        limits.max_function_defs = @min(@max(max_function_defs, 64), caps.max_function_defs);
         limits.max_instruction_defs = @min(max_instruction_defs, caps.max_instruction_defs);
         return limits;
     }
@@ -235,17 +240,51 @@ fn dotFix14(ax: i32, ay: i32, bx: i16, by: i16) i32 {
     return @intCast(@divFloor(rounded, 0x4000));
 }
 
-fn normalize(vx: i32, vy: i32) UnitVector {
-    if (vx == 0 and vy == 0) return .{ .x = 0x4000, .y = 0 };
-    const fx: f64 = @floatFromInt(vx);
-    const fy: f64 = @floatFromInt(vy);
-    const len = @sqrt(fx * fx + fy * fy);
-    const nx = fx / len * 65536.0;
-    const ny = fy / len * 65536.0;
-    return .{
-        .x = @intFromFloat(std.math.clamp(@round(nx / 4.0), -16384.0, 16384.0)),
-        .y = @intFromFloat(std.math.clamp(@round(ny / 4.0), -16384.0, 16384.0)),
-    };
+/// `Normalize`: `FT_Vector_NormLen` scaled to F2Dot14. (0, 0) keeps `current`.
+fn normalize(vx: i32, vy: i32, current: UnitVector) UnitVector {
+    if (vx == 0 and vy == 0) return current;
+    const v = normLen(vx, vy);
+    return .{ .x = @truncate(@divTrunc(v[0], 4)), .y = @truncate(@divTrunc(v[1], 4)) };
+}
+
+/// `FT_Vector_NormLen` (ftcalc.c): integer Newton iteration, 16.16 result.
+fn normLen(vx: i32, vy: i32) [2]i32 {
+    var x: u32 = @abs(vx);
+    var y: u32 = @abs(vy);
+    const sx: i32 = if (vx < 0) -1 else 1;
+    const sy: i32 = if (vy < 0) -1 else 1;
+    if (x == 0) return .{ vx, if (y > 0) sy * 0x10000 else vy };
+    if (y == 0) return .{ sx * 0x10000, vy };
+
+    var l: u32 = if (x > y) x + (y >> 1) else y + (x >> 1);
+    var shift: i32 = 31 - @as(i32, 31 - @clz(l));
+    shift -= 15 + @as(i32, @intFromBool(l >= (@as(u32, 0xAAAAAAAA) >> @intCast(shift))));
+    if (shift > 0) {
+        x <<= @intCast(shift);
+        y <<= @intCast(shift);
+        l = if (x > y) x + (y >> 1) else y + (x >> 1);
+    } else {
+        x >>= @intCast(-shift);
+        y >>= @intCast(-shift);
+        l >>= @intCast(-shift);
+    }
+
+    var b: i32 = 0x10000 - @as(i32, @bitCast(l));
+    const xs: i32 = @bitCast(x);
+    const ys: i32 = @bitCast(y);
+    var u: u32 = undefined;
+    var v: u32 = undefined;
+    while (true) {
+        u = @bitCast(xs +% ((xs *% b) >> 16));
+        v = @bitCast(ys +% ((ys *% b) >> 16));
+        var z: i32 = @divTrunc(-%@as(i32, @bitCast(u *% u +% v *% v)), 0x200);
+        z = @divTrunc(z *% ((0x10000 + b) >> 8), 0x10000);
+        b += z;
+        if (z <= 0) break;
+    }
+    const ui: i32 = @bitCast(u);
+    const vi: i32 = @bitCast(v);
+    return .{ if (sx < 0) -%ui else ui, if (sy < 0) -%vi else vi };
 }
 
 pub const Interpreter = struct {
@@ -261,6 +300,13 @@ pub const Interpreter = struct {
     /// callers rescale a fresh copy per ppem from the font's raw `cvt`
     /// FWords.
     cvt: []i32,
+
+    /// Post-`prep` CVT/storage, saved on a glyph program's first write and
+    /// restored by `discardGlyphWrites` (FT's `glyfCvt`/`glyfStorage`).
+    cvt_saved: []i32 = &.{},
+    storage_saved: []i32,
+    cvt_dirty: bool = false,
+    storage_dirty: bool = false,
 
     fdefs: []DefRecord,
     num_fdefs: u32 = 0,
@@ -314,6 +360,7 @@ pub const Interpreter = struct {
             .limits = limits,
             .stack = try allocator.alloc(i32, limits.max_stack),
             .storage = try allocator.alloc(i32, limits.max_storage),
+            .storage_saved = try allocator.alloc(i32, limits.max_storage),
             .cvt = &.{},
             .fdefs = try allocator.alloc(DefRecord, limits.max_function_defs),
             .idefs = try allocator.alloc(DefRecord, limits.max_instruction_defs),
@@ -326,7 +373,9 @@ pub const Interpreter = struct {
     pub fn deinit(self: *Interpreter) void {
         self.allocator.free(self.stack);
         self.allocator.free(self.storage);
+        self.allocator.free(self.storage_saved);
         self.allocator.free(self.cvt);
+        self.allocator.free(self.cvt_saved);
         self.allocator.free(self.fdefs);
         self.allocator.free(self.idefs);
         self.allocator.free(self.call_stack);
@@ -336,13 +385,40 @@ pub const Interpreter = struct {
     /// call once after loading `cvt` values for a new ppem.
     pub fn setCvt(self: *Interpreter, scaled_values: []const i32) Error!void {
         self.allocator.free(self.cvt);
+        self.cvt = &.{};
+        self.allocator.free(self.cvt_saved);
+        self.cvt_saved = &.{};
+        self.cvt_dirty = false;
         self.cvt = try self.allocator.dupe(i32, scaled_values);
+        self.cvt_saved = try self.allocator.alloc(i32, scaled_values.len);
+    }
+
+    /// `TT_Load_Context`: CVT and storage writes from glyph programs last
+    /// for one top-level glyph (all of its components) only.
+    pub fn discardGlyphWrites(self: *Interpreter) void {
+        if (self.cvt_dirty) @memcpy(self.cvt, self.cvt_saved);
+        if (self.storage_dirty) @memcpy(self.storage, self.storage_saved);
+        self.cvt_dirty = false;
+        self.storage_dirty = false;
+    }
+
+    fn modifyCvtCheck(self: *Interpreter) void {
+        if (self.ini_range != .glyph or self.cvt_dirty) return;
+        @memcpy(self.cvt_saved, self.cvt);
+        self.cvt_dirty = true;
     }
 
     fn setZones(self: *Interpreter) void {
         self.zp0 = zoneFor(self, self.gs.gep0);
         self.zp1 = zoneFor(self, self.gs.gep1);
         self.zp2 = zoneFor(self, self.gs.gep2);
+    }
+
+    /// FT's `metrics.x_scale`: composite programs see their `orus` (a copy of
+    /// the hinted points) at identity scale, while `scale` (`tt_metrics.scale`)
+    /// still applies to WCVTF and SSW.
+    fn orusScale(self: *const Interpreter) i32 {
+        return if (self.ini_range == .glyph and self.is_composite) 0x10000 else self.scale;
     }
 
     fn zoneFor(self: *Interpreter, sel: u1) *Zone {
@@ -366,7 +442,7 @@ pub const Interpreter = struct {
         }
 
         self.move_x_only = f_dot_p >= 0x3FFE and self.gs.free_vector.x == 0x4000;
-        self.move_y_only = f_dot_p >= 0x3FFE and self.gs.free_vector.y == 0x4000;
+        self.move_y_only = !self.move_x_only and f_dot_p >= 0x3FFE and self.gs.free_vector.y == 0x4000;
     }
 
     fn project(self: *Interpreter, dx: i32, dy: i32) i32 {
@@ -389,7 +465,19 @@ pub const Interpreter = struct {
         return self.dualProject(v1.x -% v2.x, v1.y -% v2.y);
     }
 
+    /// FT's `func_move`: `Direct_Move_X`/`_Y` ignore the other component of
+    /// a nearly axis-aligned freedom vector, so that axis stays untouched.
     fn moveDirect(self: *Interpreter, zone: *Zone, point: u16, distance: i32) void {
+        if (self.move_x_only) {
+            zone.cur[point].x +%= distance;
+            zone.tags[point] |= touch_x;
+            return;
+        }
+        if (self.move_y_only) {
+            zone.cur[point].y +%= distance;
+            zone.tags[point] |= touch_y;
+            return;
+        }
         if (self.move_vector.x != 0) {
             zone.cur[point].x +%= mulFix(distance, self.move_vector.x);
             zone.tags[point] |= touch_x;
@@ -401,6 +489,14 @@ pub const Interpreter = struct {
     }
 
     fn moveOrig(self: *Interpreter, zone: *Zone, point: u16, distance: i32) void {
+        if (self.move_x_only) {
+            zone.org[point].x +%= distance;
+            return;
+        }
+        if (self.move_y_only) {
+            zone.org[point].y +%= distance;
+            return;
+        }
         if (self.move_vector.x != 0) zone.org[point].x +%= mulFix(distance, self.move_vector.x);
         if (self.move_vector.y != 0) zone.org[point].y +%= mulFix(distance, self.move_vector.y);
     }
@@ -499,6 +595,9 @@ pub const Interpreter = struct {
             else => unreachable,
         };
         self.threshold = if ((selector & 0x0F) == 0) self.period - 1 else (@as(i32, selector & 0x0F) - 4) *% @divTrunc(self.period, 8);
+        self.period >>= 8;
+        self.phase >>= 8;
+        self.threshold >>= 8;
     }
 
     fn readCvt(self: *Interpreter, index: u32) i32 {
@@ -508,6 +607,7 @@ pub const Interpreter = struct {
 
     fn writeCvt(self: *Interpreter, index: u32, value: i32) void {
         if (index >= self.cvt.len) return;
+        self.modifyCvtCheck();
         self.cvt[index] = value;
     }
 
@@ -516,6 +616,7 @@ pub const Interpreter = struct {
     /// Runs the font program (`fpgm`) once per font; installs FDEFs used
     /// by later CVT/glyph programs.
     pub fn runFontProgram(self: *Interpreter, code: []const u8) Error!void {
+        self.pts = .{};
         try self.run(code, .font);
     }
 
@@ -539,6 +640,7 @@ pub const Interpreter = struct {
     /// `snapshot` must come from `saveFontProgram` on this interpreter.
     pub fn restoreFontProgram(self: *Interpreter, snapshot: FontProgramSnapshot) void {
         @memcpy(self.storage, snapshot.storage);
+        self.storage_dirty = false;
         @memcpy(self.fdefs[0..snapshot.fdefs.len], snapshot.fdefs);
         self.num_fdefs = @intCast(snapshot.fdefs.len);
         @memcpy(self.idefs[0..snapshot.idefs.len], snapshot.idefs);
@@ -554,6 +656,7 @@ pub const Interpreter = struct {
     /// and `self.default_gs` (only the fields `TT_Save_Context` copies —
     /// see its doc comment).
     pub fn runCvtProgram(self: *Interpreter, code: []const u8) Error!void {
+        self.discardGlyphWrites();
         self.pts = .{};
         try self.run(code, .cvt);
         self.default_gs.minimum_distance = self.gs.minimum_distance;
@@ -575,16 +678,7 @@ pub const Interpreter = struct {
         self.pts = pts;
         self.twilight = twilight;
         self.is_composite = is_composite;
-        self.gs = self.default_gs;
-
-        if (pts.n_points > 0)
-            self.loopcall_counter_max = @max(50, 10 * @as(u64, pts.n_points)) + @max(50, self.cvt.len / 10)
-        else
-            self.loopcall_counter_max = 300 + 22 * self.cvt.len;
-        self.neg_jump_counter_max = self.loopcall_counter_max;
-        self.loopcall_counter = 0;
-        self.neg_jump_counter = 0;
-
+        self.gs = if ((self.default_gs.instruct_control & 2) != 0) .{} else self.default_gs;
         try self.run(code, .glyph);
     }
 
@@ -597,6 +691,17 @@ pub const Interpreter = struct {
         self.ini_range = range;
         self.top = 0;
         self.call_top = 0;
+        self.ins_counter = 0;
+        // `TT_RunIns` budgets, recomputed for every program run.
+        self.twilight.n_points = @min(self.twilight.n_points, @max(30, 2 * (@as(u32, self.pts.n_points) + @as(u32, @intCast(@min(self.cvt.len, 0xFFFF))))));
+        self.loopcall_counter_max = if (self.pts.n_points > 0)
+            @max(50, 10 * @as(u64, self.pts.n_points)) + @max(50, self.cvt.len / 10)
+        else
+            300 + 22 * @as(u64, self.cvt.len);
+        self.loopcall_counter_max = @min(self.loopcall_counter_max, 100 * @as(u64, self.limits.num_glyphs));
+        self.neg_jump_counter_max = self.loopcall_counter_max;
+        self.loopcall_counter = 0;
+        self.neg_jump_counter = 0;
         self.gs.round_state = .to_grid;
         self.period = 64;
         self.threshold = 0;
@@ -610,7 +715,6 @@ pub const Interpreter = struct {
 
             self.opcode = self.code[self.ip];
             self.length = 1;
-
             try self.step();
 
             self.ip = @intCast(@as(i64, self.ip) +% self.length);
@@ -789,6 +893,10 @@ pub const Interpreter = struct {
             0x80 => return self.insFlippt(),
             0x5D, 0x71, 0x72 => return self.insDeltaP(op),
             0x73, 0x74, 0x75 => return self.insDeltaC(op),
+            0x22 => {
+                self.top = 0;
+                return;
+            },
             0x40 => return self.insNpushb(self.stack[self.top..]),
             0x41 => return self.insNpushw(self.stack[self.top..]),
             else => {},
@@ -821,12 +929,12 @@ pub const Interpreter = struct {
             0x06, 0x07 => try self.insSxVtl(op, pointIndexArg(args[1]), pointIndexArg(args[0]), true),
             0x08, 0x09 => try self.insSxVtl(op, pointIndexArg(args[1]), pointIndexArg(args[0]), false),
             0x0A => {
-                self.gs.proj_vector = normalize(@as(i16, @truncate(args[0])), @as(i16, @truncate(args[1])));
+                self.gs.proj_vector = normalize(@as(i16, @truncate(args[0])), @as(i16, @truncate(args[1])), self.gs.proj_vector);
                 self.gs.dual_vector = self.gs.proj_vector;
                 self.computeFuncs();
             },
             0x0B => {
-                self.gs.free_vector = normalize(@as(i16, @truncate(args[0])), @as(i16, @truncate(args[1])));
+                self.gs.free_vector = normalize(@as(i16, @truncate(args[0])), @as(i16, @truncate(args[1])), self.gs.free_vector);
                 self.computeFuncs();
             },
             0x0C => {
@@ -879,12 +987,12 @@ pub const Interpreter = struct {
             0x1C => try self.insJmpr(args),
             0x1D => self.gs.control_value_cutin = args[0],
             0x1E => self.gs.single_width_cutin = args[0],
-            0x1F => self.gs.single_width_value = args[0],
+            0x1F => self.gs.single_width_value = mulFix(args[0], self.scale),
             0x20 => {
                 args[1] = args[0];
             },
             0x21 => {},
-            0x22 => {},
+            0x22 => unreachable, // handled in step()
             0x23 => {
                 const tmp = args[0];
                 args[0] = args[1];
@@ -922,8 +1030,9 @@ pub const Interpreter = struct {
             0x48 => self.insScfs(args),
             0x49, 0x4A => self.insMd(op, args),
             0x4B => args[0] = self.cur_ppem,
-            0x4C => args[0] = 0,
-            0x4D, 0x4E => {},
+            0x4C => args[0] = self.cur_ppem,
+            0x4D => self.gs.auto_flip = true,
+            0x4E => self.gs.auto_flip = false,
             0x4F => {},
             0x50 => args[0] = @intFromBool(args[0] < args[1]),
             0x51 => args[0] = @intFromBool(args[0] <= args[1]),
@@ -996,7 +1105,7 @@ pub const Interpreter = struct {
             0x8B => args[0] = @max(args[0], args[1]),
             0x8C => args[0] = @min(args[0], args[1]),
             0x8D => self.gs.scan_type = args[0],
-            0x8E => {},
+            0x8E => self.insInstctrl(args),
             0x8F...0xAF => try self.insUnknownOrIdef(op, args),
             0xB0...0xB7 => try self.insPushb(op, args),
             0xB8...0xBF => try self.insPushw(op, args),
@@ -1279,7 +1388,7 @@ pub const Interpreter = struct {
     /// declared `popPushCount` window (SHP/SHPIX/IP/ALIGNRP/FLIPPT).
     /// Returned slice is in push order (index 0 = deepest/first-pushed).
     fn popLoop(self: *Interpreter) ?[]i32 {
-        const loop: u32 = if (self.gs.loop > 0) @intCast(self.gs.loop) else 1;
+        const loop: u32 = @intCast(self.gs.loop);
         self.gs.loop = 1;
         if (loop > self.top) return null;
         const base = self.top - loop;
@@ -1318,7 +1427,7 @@ pub const Interpreter = struct {
             b = a;
             a = -%c;
         }
-        const uv = normalize(a, b);
+        const uv = normalize(a, b, .{});
         if (is_proj) {
             self.gs.proj_vector = uv;
             self.gs.dual_vector = uv;
@@ -1329,26 +1438,12 @@ pub const Interpreter = struct {
     }
 
     fn insSdpvtl(self: *Interpreter, op: u8, args: []i32) Error!void {
-        const p2 = boundU16(args[1]);
-        const p1 = boundU16(args[0]);
+        const p1 = boundU16(args[1]);
+        const p2 = boundU16(args[0]);
         if (p2 >= self.zp1.n_points or p1 >= self.zp2.n_points) return;
-        const v1 = self.zp1.org[p2];
-        const v2 = self.zp2.org[p1];
-        var a: i32 = v1.x -% v2.x;
-        var b: i32 = v1.y -% v2.y;
         var eff_op = op;
-        if (a == 0 and b == 0) {
-            a = 0x4000;
-            eff_op = 0;
-        }
-        if ((eff_op & 1) != 0) {
-            const c = b;
-            b = a;
-            a = -%c;
-        }
-        const uv = normalize(a, b);
-        self.gs.proj_vector = uv;
-        self.gs.dual_vector = uv;
+        self.gs.dual_vector = lineVector(self.zp1.org[p2], self.zp2.org[p1], &eff_op);
+        self.gs.proj_vector = lineVector(self.zp1.cur[p2], self.zp2.cur[p1], &eff_op);
         self.computeFuncs();
     }
 
@@ -1429,12 +1524,12 @@ pub const Interpreter = struct {
     fn insShp(self: *Interpreter, op: u8) void {
         self.opcode = op;
         const pts = self.popLoop() orelse return;
-        const disp = self.computePointDisplacement(self.zp2.cur);
+        // FT's SHP passes no reference point, so rp1/rp2 itself moves too.
+        const disp = self.computePointDisplacement(null);
         if (!disp.ok) return;
         for (pts) |raw| {
             const point = boundU16(raw);
             if (point >= self.zp2.n_points) continue;
-            if (disp.refp != null and disp.refp.? == point) continue;
             self.moveZp2Point(point, disp.dx, disp.dy);
         }
     }
@@ -1643,7 +1738,7 @@ pub const Interpreter = struct {
         } else {
             const vx = self.zp1.orus[point].x -% self.zp0.orus[self.gs.rp0].x;
             const vy = self.zp1.orus[point].y -% self.zp0.orus[self.gs.rp0].y;
-            org_dist = mulFix(self.dualProject(vx, vy), self.scale);
+            org_dist = mulFix(self.dualProject(vx, vy), self.orusScale());
         }
 
         if (self.gs.single_width_cutin > 0) {
@@ -1671,6 +1766,18 @@ pub const Interpreter = struct {
         self.gs.rp1 = self.gs.rp0;
         self.gs.rp2 = point;
         if ((op & 16) != 0) self.gs.rp0 = point;
+    }
+
+    fn insInstctrl(self: *Interpreter, args: []i32) void {
+        const selector = args[1];
+        const value = args[0];
+        if (selector < 1 or selector > 3) return;
+        const flag: u8 = @as(u8, 1) << @intCast(selector - 1);
+        if (value != 0 and value != flag) return;
+        // FT's glyph-range selector-3 exception only matters for v40 subpixel hinting.
+        if (self.ini_range != .cvt) return;
+        self.gs.instruct_control &= ~flag;
+        self.gs.instruct_control |= @intCast(value);
     }
 
     fn insMirp(self: *Interpreter, op: u8, args: []i32) void {
@@ -1767,13 +1874,17 @@ pub const Interpreter = struct {
         } else {
             const vx = self.zp0.orus[l].x -% self.zp1.orus[k].x;
             const vy = self.zp0.orus[l].y -% self.zp1.orus[k].y;
-            args[0] = mulFix(self.dualProject(vx, vy), self.scale);
+            args[0] = mulFix(self.dualProject(vx, vy), self.orusScale());
         }
     }
 
     fn insWs(self: *Interpreter, args: []i32) void {
         const i = boundIndex(args[0], @intCast(self.storage.len + 1));
         if (i >= self.storage.len) return;
+        if (self.ini_range == .glyph and !self.storage_dirty) {
+            @memcpy(self.storage_saved, self.storage);
+            self.storage_dirty = true;
+        }
         self.storage[i] = args[1];
     }
 
@@ -1859,6 +1970,7 @@ pub const Interpreter = struct {
                 var bb = (b & 0xF) - 8;
                 if (bb >= 0) bb += 1;
                 bb *= f;
+                self.modifyCvtCheck();
                 self.cvt[a] +%= bb;
             }
         }
@@ -1903,6 +2015,21 @@ fn boundU16(v: i32) u16 {
 fn boundU32(v: i32) u32 {
     if (v < 0) return std.math.maxInt(u32);
     return @intCast(v);
+}
+
+fn lineVector(v1: Point, v2: Point, op: *u8) UnitVector {
+    var a: i32 = v1.x -% v2.x;
+    var b: i32 = v1.y -% v2.y;
+    if (a == 0 and b == 0) {
+        a = 0x4000;
+        op.* = 0;
+    }
+    if ((op.* & 1) != 0) {
+        const c = b;
+        b = a;
+        a = -%c;
+    }
+    return normalize(a, b, .{});
 }
 
 fn boundIndex(v: i32, limit: u32) u32 {
@@ -1994,7 +2121,7 @@ fn iupInterpolate(zone: *Zone, use_x: bool, p1: u32, p2: u32, ref1_in: u32, ref2
             } else {
                 if (!scale_valid) {
                     scale_valid = true;
-                    scale = mulDivNoRound(cur2 -% cur1, 0x10000, orus2 -% orus1);
+                    scale = mulDiv(cur2 -% cur1, 0x10000, orus2 -% orus1);
                 }
                 x = cur1 +% mulFix(getComponent(zone.orus[i], use_x) -% orus1, scale);
             }
