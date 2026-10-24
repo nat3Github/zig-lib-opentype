@@ -848,6 +848,12 @@ pub fn gradientT(geometry: GradientGeometry, x: f64, y: f64) ?f64 {
 }
 
 pub fn srcOver(dst: Rgba, src_rgb: Rgba, src_alpha: f32) Rgba {
+    // Exact shortcuts of the general formula below: the mix reduces to the
+    // source color when nothing is underneath or the source is opaque.
+    if (src_alpha == 1.0) return .{ .r = src_rgb.r, .g = src_rgb.g, .b = src_rgb.b, .a = 255 };
+    if (dst.a == 0 and src_alpha > 0) {
+        return .{ .r = src_rgb.r, .g = src_rgb.g, .b = src_rgb.b, .a = @intFromFloat(@round(std.math.clamp(src_alpha * 255.0, 0, 255))) };
+    }
     const dst_a: f32 = @as(f32, @floatFromInt(dst.a)) / 255.0;
     const out_a = src_alpha + dst_a * (1.0 - src_alpha);
     if (out_a <= 0) return .{ .r = 0, .g = 0, .b = 0, .a = 0 };
