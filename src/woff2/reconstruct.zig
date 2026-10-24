@@ -380,14 +380,16 @@ fn appendShortBE(alloc: Allocator, list: *std.ArrayList(u8), v: i32) Error!void 
     try list.append(alloc, @intCast(u & 0xff));
 }
 
+// sfwoff2.c store_points: flags, then x and y bytes at offsets known after
+// the flag pass, written straight into `out`'s spare capacity.
 fn storePoints(alloc: Allocator, points: []const Point, have_overlap: bool, out: *std.ArrayList(u8)) Error!void {
-    var flags_buf: std.ArrayList(u8) = .empty;
-    defer flags_buf.deinit(alloc);
-    var x_buf: std.ArrayList(u8) = .empty;
-    defer x_buf.deinit(alloc);
-    var y_buf: std.ArrayList(u8) = .empty;
-    defer y_buf.deinit(alloc);
+    // Flags plus repeat counts take at most one byte per point, x and y two.
+    try out.ensureUnusedCapacity(alloc, 5 * points.len);
+    const dst = out.unusedCapacitySlice();
 
+    var flag_offset: usize = 0;
+    var x_bytes: usize = 0;
+    var y_bytes: usize = 0;
     var last_flag: u8 = 0xFF; // sentinel: real flags never set bit 7 (unused)
     var repeat_count: u8 = 0;
     var last_x: i32 = 0;
@@ -397,27 +399,37 @@ fn storePoints(alloc: Allocator, points: []const Point, have_overlap: bool, out:
         var flag: u8 = if (p.on_curve) GLYF_ON_CURVE else 0;
         if (i == 0 and have_overlap) flag |= GLYF_OVERLAP_SIMPLE;
 
-        const dx = p.x - last_x;
-        const dy = p.y - last_y;
+        const dx = p.x -% last_x;
+        const dy = p.y -% last_y;
 
         if (dx == 0) {
             flag |= GLYF_THIS_X_IS_SAME;
         } else if (dx > -256 and dx < 256) {
             flag |= GLYF_X_SHORT | (if (dx > 0) GLYF_THIS_X_IS_SAME else 0);
+            x_bytes += 1;
+        } else {
+            x_bytes += 2;
         }
 
         if (dy == 0) {
             flag |= GLYF_THIS_Y_IS_SAME;
         } else if (dy > -256 and dy < 256) {
             flag |= GLYF_Y_SHORT | (if (dy > 0) GLYF_THIS_Y_IS_SAME else 0);
+            y_bytes += 1;
+        } else {
+            y_bytes += 2;
         }
 
         if (flag == last_flag and repeat_count != 255) {
-            flags_buf.items[flags_buf.items.len - 1] |= GLYF_REPEAT;
+            dst[flag_offset - 1] |= GLYF_REPEAT;
             repeat_count += 1;
         } else {
-            if (repeat_count != 0) try flags_buf.append(alloc, repeat_count);
-            try flags_buf.append(alloc, flag);
+            if (repeat_count != 0) {
+                dst[flag_offset] = repeat_count;
+                flag_offset += 1;
+            }
+            dst[flag_offset] = flag;
+            flag_offset += 1;
             repeat_count = 0;
         }
 
@@ -425,36 +437,37 @@ fn storePoints(alloc: Allocator, points: []const Point, have_overlap: bool, out:
         last_y = p.y;
         last_flag = flag;
     }
-    if (repeat_count != 0) try flags_buf.append(alloc, repeat_count);
+    if (repeat_count != 0) {
+        dst[flag_offset] = repeat_count;
+        flag_offset += 1;
+    }
 
+    var x_offset = flag_offset;
+    var y_offset = flag_offset + x_bytes;
     last_x = 0;
     last_y = 0;
     for (points) |p| {
-        const dx = p.x - last_x;
-        if (dx == 0) {
-            // nothing to write
-        } else if (dx > -256 and dx < 256) {
-            try x_buf.append(alloc, @intCast(@abs(dx)));
+        const dx = p.x -% last_x;
+        if (dx == 0) {} else if (dx > -256 and dx < 256) {
+            dst[x_offset] = @intCast(@abs(dx));
+            x_offset += 1;
         } else {
-            try appendShortBE(alloc, &x_buf, dx);
+            std.mem.writeInt(i16, dst[x_offset..][0..2], @truncate(dx), .big);
+            x_offset += 2;
         }
-        last_x += dx;
-    }
-    for (points) |p| {
-        const dy = p.y - last_y;
-        if (dy == 0) {
-            // nothing to write
-        } else if (dy > -256 and dy < 256) {
-            try y_buf.append(alloc, @intCast(@abs(dy)));
-        } else {
-            try appendShortBE(alloc, &y_buf, dy);
-        }
-        last_y += dy;
-    }
+        last_x = p.x;
 
-    try out.appendSlice(alloc, flags_buf.items);
-    try out.appendSlice(alloc, x_buf.items);
-    try out.appendSlice(alloc, y_buf.items);
+        const dy = p.y -% last_y;
+        if (dy == 0) {} else if (dy > -256 and dy < 256) {
+            dst[y_offset] = @intCast(@abs(dy));
+            y_offset += 1;
+        } else {
+            std.mem.writeInt(i16, dst[y_offset..][0..2], @truncate(dy), .big);
+            y_offset += 2;
+        }
+        last_y = p.y;
+    }
+    out.items.len += y_offset;
 }
 
 fn computeBbox(points: []const Point, out: *std.ArrayList(u8), alloc: Allocator) Error!i16 {
@@ -579,12 +592,15 @@ fn reconstructGlyf(
     defer alloc.free(loca_values);
 
     var points_size: usize = 0;
-    var glyph_buf: std.ArrayList(u8) = .empty;
-    defer glyph_buf.deinit(alloc);
+    // Grow-only scratch reused across glyphs.
+    var n_points_scratch: std.ArrayList(u16) = .empty;
+    defer n_points_scratch.deinit(alloc);
+    var points_scratch: std.ArrayList(Point) = .empty;
+    defer points_scratch.deinit(alloc);
 
     var i: u16 = 0;
     while (i < num_glyphs) : (i += 1) {
-        glyph_buf.clearRetainingCapacity();
+        loca_values[i] = combined.items.len - glyf_start;
 
         const bbox_byte_offset = bbox_bitmap_offset + @as(usize, i >> 3);
         if (bbox_byte_offset >= uncompressed.len) return error.Corrupt;
@@ -607,21 +623,21 @@ fn reconstructGlyf(
                 substreams[GLYPH_STREAM].offset = gr.pos;
             }
 
-            try appendShortBE(alloc, &glyph_buf, n_contours);
+            try appendShortBE(alloc, combined, n_contours);
 
             if (substreams[BBOX_STREAM].offset + 8 > uncompressed.len) return error.Corrupt;
             x_min = std.mem.readInt(i16, uncompressed[substreams[BBOX_STREAM].offset..][0..2], .big);
-            try glyph_buf.appendSlice(alloc, uncompressed[substreams[BBOX_STREAM].offset..][0..8]);
+            try combined.appendSlice(alloc, uncompressed[substreams[BBOX_STREAM].offset..][0..8]);
             substreams[BBOX_STREAM].offset += 8;
 
             if (substreams[COMPOSITE_STREAM].offset + comp.size > uncompressed.len) return error.Corrupt;
-            try glyph_buf.appendSlice(alloc, uncompressed[substreams[COMPOSITE_STREAM].offset..][0..comp.size]);
+            try combined.appendSlice(alloc, uncompressed[substreams[COMPOSITE_STREAM].offset..][0..comp.size]);
             substreams[COMPOSITE_STREAM].offset += comp.size;
 
             if (comp.have_instructions) {
-                try appendShortBE(alloc, &glyph_buf, @as(i32, @intCast(instruction_size)));
+                try appendShortBE(alloc, combined, @as(i32, @intCast(instruction_size)));
                 if (substreams[INSTRUCTION_STREAM].offset + instruction_size > uncompressed.len) return error.Corrupt;
-                try glyph_buf.appendSlice(alloc, uncompressed[substreams[INSTRUCTION_STREAM].offset..][0..instruction_size]);
+                try combined.appendSlice(alloc, uncompressed[substreams[INSTRUCTION_STREAM].offset..][0..instruction_size]);
                 substreams[INSTRUCTION_STREAM].offset += instruction_size;
             }
         } else if (n_contours > 0) {
@@ -632,8 +648,8 @@ fn reconstructGlyf(
                 have_overlap = uncompressed[overlap_byte_offset] & (@as(u8, 0x80) >> @intCast(i & 7)) != 0;
             }
 
-            const n_points_arr = try alloc.alloc(u16, n_contours);
-            defer alloc.free(n_points_arr);
+            try n_points_scratch.resize(alloc, n_contours);
+            const n_points_arr = n_points_scratch.items;
 
             var np_reader = Reader{ .data = uncompressed, .pos = substreams[N_POINTS_STREAM].offset };
             var total_n_points: usize = 0;
@@ -657,8 +673,8 @@ fn reconstructGlyf(
             if (substreams[GLYPH_STREAM].offset + triplet_size > uncompressed.len) return error.Corrupt;
             const triplet_buf = uncompressed[substreams[GLYPH_STREAM].offset..][0..triplet_size];
 
-            const points = try alloc.alloc(Point, total_n_points);
-            defer alloc.free(points);
+            try points_scratch.resize(alloc, total_n_points);
+            const points = points_scratch.items;
             const triplet_bytes_used = try tripletDecode(flags_slice, triplet_buf, total_n_points, points);
 
             substreams[FLAG_STREAM].offset += total_n_points;
@@ -668,36 +684,34 @@ fn reconstructGlyf(
             const instruction_size: usize = try gr.read255UShort();
             substreams[GLYPH_STREAM].offset = gr.pos;
 
-            try appendShortBE(alloc, &glyph_buf, n_contours);
+            try appendShortBE(alloc, combined, n_contours);
 
             if (have_bbox) {
                 if (substreams[BBOX_STREAM].offset + 8 > uncompressed.len) return error.Corrupt;
                 x_min = std.mem.readInt(i16, uncompressed[substreams[BBOX_STREAM].offset..][0..2], .big);
-                try glyph_buf.appendSlice(alloc, uncompressed[substreams[BBOX_STREAM].offset..][0..8]);
+                try combined.appendSlice(alloc, uncompressed[substreams[BBOX_STREAM].offset..][0..8]);
                 substreams[BBOX_STREAM].offset += 8;
             } else {
-                x_min = try computeBbox(points, &glyph_buf, alloc);
+                x_min = try computeBbox(points, combined, alloc);
             }
 
             var end_point: i32 = -1;
             for (n_points_arr) |np| {
                 end_point += np;
                 if (end_point >= 65536) return error.Corrupt;
-                try appendShortBE(alloc, &glyph_buf, end_point);
+                try appendShortBE(alloc, combined, end_point);
             }
 
-            try appendShortBE(alloc, &glyph_buf, @as(i32, @intCast(instruction_size)));
+            try appendShortBE(alloc, combined, @as(i32, @intCast(instruction_size)));
             if (substreams[INSTRUCTION_STREAM].offset + instruction_size > uncompressed.len) return error.Corrupt;
-            try glyph_buf.appendSlice(alloc, uncompressed[substreams[INSTRUCTION_STREAM].offset..][0..instruction_size]);
+            try combined.appendSlice(alloc, uncompressed[substreams[INSTRUCTION_STREAM].offset..][0..instruction_size]);
             substreams[INSTRUCTION_STREAM].offset += instruction_size;
 
-            try storePoints(alloc, points, have_overlap, &glyph_buf);
+            try storePoints(alloc, points, have_overlap, combined);
         } else {
             if (have_bbox) return error.Corrupt; // empty glyph must not have an explicit bbox
         }
 
-        loca_values[i] = combined.items.len - glyf_start;
-        try combined.appendSlice(alloc, glyph_buf.items);
         while ((combined.items.len - glyf_start) % 4 != 0) try combined.append(alloc, 0);
 
         x_mins[i] = x_min;
