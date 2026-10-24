@@ -1827,6 +1827,13 @@ fn isLb20aWordStartContext(class: LineBreakClass) bool {
     };
 }
 
+// The codepoint before an LB20a boundary is the hyphen (HY, or U+2010
+// which is BA) or a CM/ZWJ riding on it.
+fn mayEndWordInitialHyphen(previous_raw_class: u8) bool {
+    return previous_raw_class == @backingInt(LineBreakClass.hy) or previous_raw_class == @backingInt(LineBreakClass.ba) or
+        previous_raw_class == @backingInt(LineBreakClass.cm) or previous_raw_class == @backingInt(LineBreakClass.zwj);
+}
+
 fn lb20aNoBreakAfterWordInitialHyphen(text: []const u21, boundary_index: usize) bool {
     if (boundary_index == 0) return false;
     // Skip back over any CM/ZWJ run attached to the hyphen (LB9/10) — the
@@ -1994,6 +2001,7 @@ pub const LineBreakIterator = struct {
     pos: usize = 0,
     state: u8 = tables.line_break_state_sot,
     prev_was_zwj: bool = false,
+    previous_raw_class: u8 = @backingInt(LineBreakClass.xx),
     done: bool = false,
     /// CSS `line-break` strictness. Default `.strict` reproduces the exact
     /// UAX #14 default algorithm (unchanged from before tailoring existed).
@@ -2154,11 +2162,11 @@ pub const LineBreakIterator = struct {
                 is_break = boundary_index > 0 and isEastAsianWide(self.text[boundary_index - 1]);
                 is_mandatory = false;
             } else if (boundary_index > 0 and prev_state < tables.line_break_col_eot and
-                isLb25TablePair(@fromBackingInt(@intCast(prev_state)), LineBreakClass.of(self.text[boundary_index])))
+                isLb25TablePair(@fromBackingInt(@intCast(prev_state)), @fromBackingInt(@intCast(raw_class))))
             { // LB25
                 is_break = !lb25Prohibited(self.text, boundary_index);
                 is_mandatory = false;
-            } else if (resolvesToAlUnderLb1(raw_class) and
+            } else if (resolvesToAlUnderLb1(raw_class) and mayEndWordInitialHyphen(self.previous_raw_class) and
                 lb20aNoBreakAfterWordInitialHyphen(self.text, boundary_index))
             { // LB20a
                 is_break = false;
@@ -2208,6 +2216,7 @@ pub const LineBreakIterator = struct {
 
             self.state = val & ~(tables.line_break_allowed_break_bit | tables.line_break_mandatory_break_bit);
             self.prev_was_zwj = class == @backingInt(LineBreakClass.zwj);
+            self.previous_raw_class = raw_class;
             self.pos += 1;
 
             if (is_break) {
