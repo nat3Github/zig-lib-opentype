@@ -117,6 +117,17 @@ pub const BitReader = struct {
         }
     }
 
+    // BrotliFillBitWindow for a runtime n_bits <= 24: libbrotlidec takes only
+    // the 32-bit refill there, which inlines to one compare.
+    inline fn fillBitWindow32(self: *BitReader, input: []const u8) void {
+        if (self.bit_pos < 32 or self.next_in + 4 > input.len) return;
+        self.val >>= 32;
+        self.bit_pos ^= 32;
+        self.val |= @as(RegT, std.mem.readInt(u32, input[self.next_in..][0..4], .little)) << 32;
+        self.avail_in -%= 4;
+        self.next_in += 4;
+    }
+
     // Guarantees only 16 bits, reading at most 4 bytes of input.
     pub fn fillBitWindow16(self: *BitReader, input: []const u8) void {
         self.fillBitWindowConst(17, input);
@@ -142,7 +153,7 @@ pub const BitReader = struct {
     }
 
     pub fn getBits(self: *BitReader, n_bits: u32, input: []const u8) u32 {
-        self.fillBitWindow(n_bits, input);
+        self.fillBitWindow32(input);
         return @as(u32, @truncate(self.getBitsUnmasked())) & bitMask(n_bits);
     }
 
@@ -181,7 +192,7 @@ pub const BitReader = struct {
     // Assumes enough input remains to perform fillBitWindow.
     pub fn readBits(self: *BitReader, n_bits: u32, input: []const u8) u32 {
         var val: u32 = 0;
-        self.fillBitWindow(n_bits, input);
+        self.fillBitWindow32(input);
         self.takeBits(n_bits, &val);
         return val;
     }

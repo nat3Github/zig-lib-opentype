@@ -15,9 +15,7 @@ const transform_table = @import("transform_table.zig");
 // the resumable NeedsMoreInput/NeedsMoreOutput state machine, the Safe*
 // bit-reader variants, ring-buffer wraparound, and custom/compound
 // dictionaries are all dropped. Output is written directly into the final,
-// exactly-sized buffer and doubles as its own LZ77 history; backward copies
-// are a plain increasing-index byte loop, which stays correct even when
-// distance < length.
+// exactly-sized buffer and doubles as its own LZ77 history.
 
 const BitReader = bit_reader_mod.BitReader;
 const HuffmanCode = huffman_mod.HuffmanCode;
@@ -695,17 +693,29 @@ fn processCommands(
             if (dec.distance_code <= 0 or @as(usize, @intCast(dec.distance_code)) > dec.pos) return error.Corrupt;
             const dist: usize = @intCast(dec.distance_code);
             if (dec.pos + n > dec.output.len) return error.Corrupt;
-            // Overlapping copy as non-overlapping chunks: after each chunk
-            // the copied region repeats with twice the period.
             const output = dec.output;
             const pos = dec.pos;
-            var copied: usize = 0;
-            var period = dist;
-            while (copied < n) {
-                const chunk = @min(period, n - copied);
-                @memcpy(output[pos + copied ..][0..chunk], output[pos + copied - period ..][0..chunk]);
-                copied += chunk;
-                period *= 2;
+            if (dist >= 16 and pos + 16 <= output.len) {
+                // libbrotlidec's memmove16: one fixed 16-byte copy covers
+                // most matches; bytes written past pos+n are overwritten later.
+                output[pos..][0..16].* = output[pos - dist ..][0..16].*;
+                var copied: usize = 16;
+                while (copied < n) {
+                    const chunk = @min(dist, n - copied);
+                    @memcpy(output[pos + copied ..][0..chunk], output[pos + copied - dist ..][0..chunk]);
+                    copied += chunk;
+                }
+            } else {
+                // Overlapping copy as non-overlapping chunks: after each chunk
+                // the copied region repeats with twice the period.
+                var copied: usize = 0;
+                var period = dist;
+                while (copied < n) {
+                    const chunk = @min(period, n - copied);
+                    @memcpy(output[pos + copied ..][0..chunk], output[pos + copied - period ..][0..chunk]);
+                    copied += chunk;
+                    period *= 2;
+                }
             }
             dec.pos = pos + n;
         }
