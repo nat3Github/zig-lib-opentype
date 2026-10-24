@@ -3,7 +3,7 @@ pub const IPoint = struct { x: i32, y: i32 };
 pub const ScaledPoint = struct { p: IPoint, on: bool };
 pub const DrawOp = struct { bitmap: Bitmap8bit, paint: CoverageMaskFillSource };
 
-pub const RasterizeColrError = parsing.Font.ParseError || RasterizeError || error{ColrPaintNestingTooDeep};
+pub const RasterizeColrError = parsing.Font.ParseError || RasterizeError;
 
 const mask_gamma = @import("mask_gamma.zig");
 const Rasterizer = @import("rasterizer.zig").Rasterizer;

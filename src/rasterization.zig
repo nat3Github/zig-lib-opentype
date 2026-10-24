@@ -804,7 +804,7 @@ pub const OutlineSource = union(enum) {
     };
 };
 
-pub const RasterizeColrError = parsing.Font.ParseError || RasterizeError || error{ColrPaintNestingTooDeep};
+pub const RasterizeColrError = parsing.Font.ParseError || RasterizeError;
 
 pub const Rgba = struct {
     r: u8,

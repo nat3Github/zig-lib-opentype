@@ -230,12 +230,12 @@ pub const ColrWalker = struct {
     /// the same infinite-recursion class as composite-glyf/CFF-subroutine
     /// self-reference. Every recursive edge in the walk below (`PaintColrLayers`
     /// layers, transform-wrapper children, `PaintColrGlyph`) is bounded by this
-    /// depth cap, matching the `max_nesting_level` pattern already used for
-    /// GSUB/GPOS chaining-context recursion in shaping.zig.
+    /// depth cap. Like hb_paint_context_t::recurse, a subtree past the cap
+    /// is skipped and the rest of the glyph still paints.
     const max_paint_nesting: u32 = 64;
 
     pub fn walkPaint(self: *ColrWalker, reader: parsing.Table.COLR.PaintReader, matrix: Affine, depth: u32) RasterizeColrError!void {
-        if (depth > max_paint_nesting) return error.ColrPaintNestingTooDeep;
+        if (depth > max_paint_nesting) return;
         if (self.edges_left == 0) return;
         self.edges_left -= 1;
         const format = try reader.format();
@@ -269,7 +269,7 @@ pub const ColrWalker = struct {
                 var color_matrix = matrix;
                 var color_depth: u32 = 0;
                 const paint: CoverageMaskFillSource = while (true) {
-                    if (color_depth > max_paint_nesting) return error.ColrPaintNestingTooDeep;
+                    if (color_depth > max_paint_nesting) return;
                     const color_format = try color_reader.format();
                     switch (color_format) {
                         2, 3 => { // PaintSolid, PaintVarSolid
