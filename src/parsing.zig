@@ -3780,8 +3780,8 @@ pub const Table = struct {
     };
 
     /// Embedded color-bitmap strikes (OT spec 5.7.1/5.7.3), the
-    /// `CBLC`+`CBDT` counterpart to `sbix`. Same exact-ppem strike matching
-    /// as `sbix` (see `sbix.findStrike`); only image formats 17/18 (small/
+    /// `CBLC`+`CBDT` counterpart to `sbix`. Same strike choice as `sbix`
+    /// (see `findStrike`); only image formats 17/18 (small/
     /// big metrics + PNG data) are decoded — the only CBDT record shapes
     /// carrying a PNG payload — and only index subtable formats 1/2/3,
     /// which cover every color-bitmap font seen in practice. Sparse index
@@ -3793,6 +3793,10 @@ pub const Table = struct {
             bit_depth: u8,
             index_subtable_array_offset: u32,
             number_of_index_subtables: u32,
+
+            pub fn ppem(self: Strike) u16 {
+                return @max(self.ppem_x, self.ppem_y);
+            }
         };
 
         pub const GraphicError = error{
@@ -3831,16 +3835,18 @@ pub const Table = struct {
             };
         }
 
-        /// Exact-match strike lookup, mirroring `sbix.findStrike` (CBLC
-        /// strikes aren't scaled to arbitrary sizes either).
+        /// hb's `CBLC::choose_strike`: the smallest strike at or above
+        /// `ppem`, else the largest below it. The caller scales the bitmap.
         pub fn findStrike(data: []const u8, ppem: u16) Font.ParseError!?Strike {
             const count = strikeCount(data);
-            var i: u32 = 0;
+            if (count == 0) return null;
+            var best = try strikeAt(data, 0);
+            var i: u32 = 1;
             while (i < count) : (i += 1) {
                 const strike = try strikeAt(data, i);
-                if (strike.ppem_x == ppem and strike.ppem_y == ppem) return strike;
+                if ((ppem <= strike.ppem() and strike.ppem() < best.ppem()) or (ppem > best.ppem() and strike.ppem() > best.ppem())) best = strike;
             }
-            return null;
+            return best;
         }
 
         const IndexSubtableHeader = struct {

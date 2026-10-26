@@ -771,14 +771,41 @@ pub fn rasterizeCbdt(
     glyph_id: u16,
 ) RasterizeCbdtError!?BitmapRgba8bit {
     const strike = try parsing.Table.CBLC.findStrike(cblc_data, ppem) orelse return null;
-    const decoded = try parsing.Table.CBLC.decodeGlyph(scratch_alloc, alloc, cblc_data, cbdt_data, strike, glyph_id) orelse return null;
+    var decoded = try parsing.Table.CBLC.decodeGlyph(scratch_alloc, alloc, cblc_data, cbdt_data, strike, glyph_id) orelse return null;
+    errdefer decoded.image.deinit(alloc);
 
-    return .{
+    const box = cbdtBox(strike.ppem(), ppem, .{
         .width = decoded.image.width,
-        .rows = decoded.image.height,
-        .left = decoded.hori_bearing_x,
-        .top = decoded.hori_bearing_y,
-        .pixels_row_major = decoded.image.pixels,
+        .height = decoded.image.height,
+        .hori_bearing_x = decoded.hori_bearing_x,
+        .hori_bearing_y = decoded.hori_bearing_y,
+    }) orelse {
+        decoded.image.deinit(alloc);
+        return null;
+    };
+    if (box.width != decoded.image.width or box.rows != decoded.image.height) {
+        const resized = try resizeImageBilinear(alloc, decoded.image, box.width, box.rows);
+        decoded.image.deinit(alloc);
+        decoded.image = resized;
+    }
+    return .{ .width = box.width, .rows = box.rows, .left = box.left, .top = box.top, .pixels_row_major = decoded.image.pixels };
+}
+
+// Scales the chosen strike's bitmap box to `ppem`, as `sbixBox` does.
+fn cbdtBox(strike_ppem: u16, ppem: u16, dimensions: parsing.Table.CBLC.Dimensions) ?struct { width: u32, rows: u32, left: i32, top: i32 } {
+    if (strike_ppem == ppem or strike_ppem == 0) {
+        return .{ .width = dimensions.width, .rows = dimensions.height, .left = dimensions.hori_bearing_x, .top = dimensions.hori_bearing_y };
+    }
+    const scale: f32 = @as(f32, @floatFromInt(ppem)) / @as(f32, @floatFromInt(strike_ppem));
+    const width: u32 = @intFromFloat(@round(@as(f32, @floatFromInt(dimensions.width)) * scale));
+    const rows: u32 = @intFromFloat(@round(@as(f32, @floatFromInt(dimensions.height)) * scale));
+    // A tiny strike ppem makes the upscale font-controlled and unbounded.
+    if (width > parsing.png.max_dimension or rows > parsing.png.max_dimension) return null;
+    return .{
+        .width = width,
+        .rows = rows,
+        .left = @intFromFloat(@round(@as(f32, @floatFromInt(dimensions.hori_bearing_x)) * scale)),
+        .top = @intFromFloat(@round(@as(f32, @floatFromInt(dimensions.hori_bearing_y)) * scale)),
     };
 }
 
@@ -786,7 +813,8 @@ pub fn rasterizeCbdt(
 pub fn cbdtBounds(cblc_data: []const u8, cbdt_data: []const u8, ppem: u16, glyph_id: u16) RasterizeCbdtError!?BitmapRgba8bit {
     const strike = try parsing.Table.CBLC.findStrike(cblc_data, ppem) orelse return null;
     const dimensions = try parsing.Table.CBLC.glyphDimensions(cblc_data, cbdt_data, strike, glyph_id) orelse return null;
-    return .{ .width = dimensions.width, .rows = dimensions.height, .left = dimensions.hori_bearing_x, .top = dimensions.hori_bearing_y, .pixels_row_major = Bitmap8bit.empty.pixels_row_major };
+    const box = cbdtBox(strike.ppem(), ppem, dimensions) orelse return null;
+    return .{ .width = box.width, .rows = box.rows, .left = box.left, .top = box.top, .pixels_row_major = Bitmap8bit.empty.pixels_row_major };
 }
 
 pub const OutlineSource = union(enum) {
