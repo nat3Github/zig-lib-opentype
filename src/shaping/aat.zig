@@ -5,6 +5,7 @@
 const std = @import("std");
 const parsing = @import("../parsing.zig");
 const common = @import("common.zig");
+const fallback_mod = @import("fallback.zig");
 const morx = parsing.Table.morx;
 const Buffer = common.Buffer;
 const Digest = common.Digest;
@@ -396,6 +397,7 @@ fn markDeleted(buffer: *Buffer, info: *GlyphInfo) void {
     buffer.has_aat_deleted = true;
     info.is_aat_deleted = true;
     info.is_hidden = true;
+    fallback_mod.pinFormatProps(info);
 }
 
 /// hb_aat_apply_context_t::replace_glyph_inplace. GDEF props follow lazily:

@@ -2783,8 +2783,8 @@ pub const Table = struct {
             // writing mode metrics variation, not outline shape) is inert
             // until vmtx support lands.
             const metric = hmtx.metricForGlyph(hmtx_data, glyph_id, number_of_h_metrics);
-            const pp1x: f64 = @floatFromInt(@as(i32, x_min) - @as(i32, metric.left_side_bearing));
-            const pp2x: f64 = pp1x + @as(f64, @floatFromInt(metric.advance_width));
+            const pp1x: f32 = @floatFromInt(@as(i32, x_min) - @as(i32, metric.left_side_bearing));
+            const pp2x: f32 = pp1x + @as(f32, @floatFromInt(metric.advance_width));
 
             const variation_data = gvar.glyphVariationData(gvar_header, gvar_data, glyph_id);
 
@@ -2837,6 +2837,140 @@ pub const Table = struct {
             );
         }
 
+        pub const Bounds = struct { x_min: f64, y_min: f64, x_max: f64, y_max: f64 };
+
+        /// `outlineVaried`'s rounding per component moves a composite by a
+        /// unit from hb's extents, which keep fractional points to the end.
+        pub fn boundsVaried(
+            alloc: Allocator,
+            glyf_data: []const u8,
+            loca_data: []const u8,
+            index_to_loc_format: i16,
+            hmtx_data: []const u8,
+            number_of_h_metrics: u16,
+            gvar_header: gvar.Header,
+            gvar_data: []const u8,
+            glyph_id: u16,
+            normalized_coords: []const f32,
+        ) (Font.ParseError || error{OutOfMemory})!Bounds {
+            const context: VariedPoints = .{
+                .alloc = alloc,
+                .glyf_data = glyf_data,
+                .loca_data = loca_data,
+                .index_to_loc_format = index_to_loc_format,
+                .hmtx_data = hmtx_data,
+                .number_of_h_metrics = number_of_h_metrics,
+                .gvar_header = gvar_header,
+                .gvar_data = gvar_data,
+                .normalized_coords = normalized_coords,
+            };
+            var points: std.ArrayList(gvar.Point2) = .empty;
+            defer points.deinit(alloc);
+            var loads: u32 = 0;
+            try context.collect(glyph_id, 0, &loads, &points);
+            if (points.items.len == 0) return .{ .x_min = 0, .y_min = 0, .x_max = 0, .y_max = 0 };
+            var bounds: Bounds = .{ .x_min = points.items[0].x, .y_min = points.items[0].y, .x_max = points.items[0].x, .y_max = points.items[0].y };
+            for (points.items[1..]) |point| {
+                bounds.x_min = @min(bounds.x_min, point.x);
+                bounds.y_min = @min(bounds.y_min, point.y);
+                bounds.x_max = @max(bounds.x_max, point.x);
+                bounds.y_max = @max(bounds.y_max, point.y);
+            }
+            return bounds;
+        }
+
+        const VariedPoints = struct {
+            alloc: Allocator,
+            glyf_data: []const u8,
+            loca_data: []const u8,
+            index_to_loc_format: i16,
+            hmtx_data: []const u8,
+            number_of_h_metrics: u16,
+            gvar_header: gvar.Header,
+            gvar_data: []const u8,
+            normalized_coords: []const f32,
+
+            /// Same depth, load and point caps as `outlineVariedRecursive`.
+            fn collect(self: VariedPoints, glyph_id: u16, depth: u32, loads: *u32, out: *std.ArrayList(gvar.Point2)) (Font.ParseError || error{OutOfMemory})!void {
+                if (depth > 8) return error.RecursionLimitExceeded;
+                try spendLoad(loads);
+                const alloc = self.alloc;
+                const bounds = try locaBounds(self.loca_data, self.index_to_loc_format, glyph_id);
+                if (bounds.start > bounds.end or bounds.end > self.glyf_data.len) return error.InvalidTableFormat;
+                if (bounds.start == bounds.end) return;
+
+                var cursor = Cursor{ .data = self.glyf_data[bounds.start..bounds.end] };
+                const number_of_contours = try cursor.readI16();
+                const x_min = try cursor.readI16();
+                try cursor.skip(6);
+                const metric = hmtx.metricForGlyph(self.hmtx_data, glyph_id, self.number_of_h_metrics);
+                const pp1x: f32 = @floatFromInt(@as(i32, x_min) - @as(i32, metric.left_side_bearing));
+                const pp2x: f32 = pp1x + @as(f32, @floatFromInt(metric.advance_width));
+                const variation_data = gvar.glyphVariationData(self.gvar_header, self.gvar_data, glyph_id);
+
+                if (number_of_contours >= 0) {
+                    const raw = try decodeSimpleGlyph(alloc, &cursor, number_of_contours);
+                    defer alloc.free(raw.points);
+                    defer alloc.free(raw.end_points_of_contours);
+                    const n_real = raw.points.len;
+                    const extended = try alloc.alloc(gvar.Point2, n_real + 4);
+                    defer alloc.free(extended);
+                    for (extended[0..n_real], raw.points) |*e, p| e.* = .{ .x = @floatFromInt(p.x), .y = @floatFromInt(p.y) };
+                    setPhantoms(extended[n_real..], pp1x, pp2x);
+                    if (variation_data.len != 0) try gvar.applyDeltas(alloc, self.gvar_header, variation_data, extended, raw.end_points_of_contours, self.normalized_coords);
+                    if (out.items.len + n_real > std.math.maxInt(u16)) return error.InvalidTableFormat;
+                    out.appendSlice(alloc, extended[0..n_real]) catch return error.OutOfMemory;
+                    return;
+                }
+
+                var headers: std.ArrayList(ComponentHeader) = .empty;
+                defer headers.deinit(alloc);
+                var more = true;
+                while (more) {
+                    const h = try readComponentHeader(&cursor);
+                    headers.append(alloc, h) catch return error.OutOfMemory;
+                    more = h.more;
+                }
+                const n = headers.items.len;
+                const extended = try alloc.alloc(gvar.Point2, n + 4);
+                defer alloc.free(extended);
+                for (extended[0..n], headers.items) |*e, h| e.* = if (h.args_are_xy) .{ .x = @floatCast(h.arg1), .y = @floatCast(h.arg2) } else .{ .x = 0, .y = 0 };
+                setPhantoms(extended[n..], pp1x, pp2x);
+                if (variation_data.len != 0) try gvar.applyDeltas(alloc, self.gvar_header, variation_data, extended, &.{}, self.normalized_coords);
+
+                const first_point = out.items.len;
+                for (headers.items, extended[0..n]) |h, xy| {
+                    var component: std.ArrayList(gvar.Point2) = .empty;
+                    defer component.deinit(alloc);
+                    try self.collect(h.glyph_index, depth + 1, loads, &component);
+                    var dx: f64 = undefined;
+                    var dy: f64 = undefined;
+                    if (h.args_are_xy) {
+                        dx, dy = componentXyOffset(h, xy.x, xy.y);
+                    } else {
+                        const anchor = h.pointIndices();
+                        const composite_points = out.items[first_point..];
+                        if (anchor[0] >= composite_points.len or anchor[1] >= component.items.len) return error.InvalidTableFormat;
+                        const p1 = composite_points[anchor[0]];
+                        const p2 = component.items[anchor[1]];
+                        dx = p1.x - (h.xx * p2.x + h.xy * p2.y);
+                        dy = p1.y - (h.yx * p2.x + h.yy * p2.y);
+                    }
+                    if (out.items.len + component.items.len > std.math.maxInt(u16)) return error.InvalidTableFormat;
+                    for (component.items) |p| {
+                        out.append(alloc, .{ .x = @floatCast(h.xx * p.x + h.xy * p.y + dx), .y = @floatCast(h.yx * p.x + h.yy * p.y + dy) }) catch return error.OutOfMemory;
+                    }
+                }
+            }
+
+            fn setPhantoms(phantoms: []gvar.Point2, pp1x: f32, pp2x: f32) void {
+                phantoms[0] = .{ .x = pp1x, .y = 0 };
+                phantoms[1] = .{ .x = pp2x, .y = 0 };
+                phantoms[2] = .{ .x = 0, .y = 0 };
+                phantoms[3] = .{ .x = 0, .y = 0 };
+            }
+        };
+
         fn decodeCompositeGlyphVaried(
             alloc: Allocator,
             glyf_data: []const u8,
@@ -2847,8 +2981,8 @@ pub const Table = struct {
             gvar_header: gvar.Header,
             gvar_data: []const u8,
             cursor: *Cursor,
-            pp1x: f64,
-            pp2x: f64,
+            pp1x: f32,
+            pp2x: f32,
             variation_data: []const u8,
             normalized_coords: []const f32,
             depth: u32,
@@ -2872,7 +3006,7 @@ pub const Table = struct {
             const n = headers.items.len;
             const extended = try alloc.alloc(gvar.Point2, n + 4);
             defer alloc.free(extended);
-            for (extended[0..n], headers.items) |*e, h| e.* = if (h.args_are_xy) .{ .x = h.arg1, .y = h.arg2 } else .{ .x = 0, .y = 0 };
+            for (extended[0..n], headers.items) |*e, h| e.* = if (h.args_are_xy) .{ .x = @floatCast(h.arg1), .y = @floatCast(h.arg2) } else .{ .x = 0, .y = 0 };
             extended[n] = .{ .x = pp1x, .y = 0 };
             extended[n + 1] = .{ .x = pp2x, .y = 0 };
             extended[n + 2] = .{ .x = 0, .y = 0 };
@@ -2927,7 +3061,7 @@ pub const Table = struct {
     // where bit-exact fixed-point matters, and f64 has ample precision for
     // outline-scale deltas.
     pub const gvar = struct {
-        pub const Point2 = struct { x: f64, y: f64 };
+        pub const Point2 = struct { x: f32, y: f32 };
 
         pub const Header = struct {
             axis_count: u16,
@@ -3050,8 +3184,8 @@ pub const Table = struct {
             return .{ .points = points, .all = false };
         }
 
-        fn readPackedDeltas(alloc: Allocator, data: []const u8, pos: *usize, count: usize) (Font.ParseError || error{OutOfMemory})![]f64 {
-            const deltas = try alloc.alloc(f64, count);
+        fn readPackedDeltas(alloc: Allocator, data: []const u8, pos: *usize, count: usize) (Font.ParseError || error{OutOfMemory})![]f32 {
+            const deltas = try alloc.alloc(f32, count);
             errdefer alloc.free(deltas);
             var i: usize = 0;
             while (i < count) {
@@ -3095,13 +3229,13 @@ pub const Table = struct {
             im_start_coords: []const f32,
             im_end_coords: []const f32,
             normalized_coords: []const f32,
-        ) f64 {
-            var apply: f64 = 1.0;
+        ) f32 {
+            var apply: f32 = 1.0;
             var i: usize = 0;
             while (i < axis_count) : (i += 1) {
-                const tc: f64 = tuple_coords[i];
+                const tc: f32 = tuple_coords[i];
                 if (tc == 0) continue;
-                const ncv: f64 = if (i < normalized_coords.len) normalized_coords[i] else 0;
+                const ncv: f32 = if (i < normalized_coords.len) normalized_coords[i] else 0;
                 if (ncv == 0) return 0;
                 if (tc == ncv) continue;
 
@@ -3110,8 +3244,8 @@ pub const Table = struct {
                         apply = apply * ncv / tc;
                     } else return 0;
                 } else {
-                    const s: f64 = im_start_coords[i];
-                    const e: f64 = im_end_coords[i];
+                    const s: f32 = im_start_coords[i];
+                    const e: f32 = im_end_coords[i];
                     if (ncv <= s or ncv >= e) return 0;
                     if (ncv < tc) {
                         apply = apply * (ncv - s) / (tc - s);
@@ -3156,7 +3290,7 @@ pub const Table = struct {
                 const d1 = out1 - in1;
                 const d2 = out2 - in2;
                 if (in1 != in2 or out1 == out2) {
-                    const scale: f64 = if (in1 != in2) (out2 - out1) / (in2 - in1) else 0;
+                    const scale: f32 = if (in1 != in2) (out2 - out1) / (in2 - in1) else 0;
                     var p = p1;
                     while (p <= p2) : (p += 1) {
                         const v = @field(in_points[p], axis);
@@ -3325,9 +3459,13 @@ pub const Table = struct {
                         has_delta[idx] = true;
                         points_out[idx].x += deltas_x[j] * scale;
                         points_out[idx].y += deltas_y[j] * scale;
+                        // hb sums deltas: going through the point would drop bits at f32.
+                        total_delta[idx].x += deltas_x[j] * scale;
+                        total_delta[idx].y += deltas_y[j] * scale;
                     }
                     interpolateDeltas(contour_ends, points_out, points_org, has_delta);
                     for (0..n_points) |j| {
+                        if (has_delta[j]) continue;
                         total_delta[j].x += points_out[j].x - points_org[j].x;
                         total_delta[j].y += points_out[j].y - points_org[j].y;
                     }

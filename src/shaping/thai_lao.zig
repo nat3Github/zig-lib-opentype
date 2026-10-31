@@ -1,6 +1,7 @@
 // Derived from HarfBuzz (Old MIT); see THIRD_PARTY_LICENSES.
 const parsing = @import("../parsing.zig");
 const common = @import("common.zig");
+const fallback_mod = @import("fallback.zig");
 const Buffer = common.Buffer;
 const Cmap = common.Cmap;
 const Tag = common.Tag;
@@ -173,8 +174,10 @@ fn doThaiPuaShaping(cmap: ?Cmap, buffer: *Buffer) void {
 
         buffer.unsafeToBreak(base, i);
         if (action == .rd) {
+            fallback_mod.pinProps(&info[base], @intCast(info[base].codepoint));
             info[base].codepoint = thaiPuaShape(cmap, info[base].codepoint, action);
         } else {
+            fallback_mod.pinProps(&info[i], @intCast(glyph_info.codepoint));
             info[i].codepoint = thaiPuaShape(cmap, glyph_info.codepoint, action);
         }
     }

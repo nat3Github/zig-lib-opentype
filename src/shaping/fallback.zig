@@ -34,16 +34,32 @@ const max_extents_coordinate = 32767;
 pub fn prepare(buffer: *Buffer, recategorize_marks: bool) void {
     for (buffer.info.items) |*info| {
         const codepoint: u21 = @intCast(info.codepoint);
-        const nonspacing = unicode.isNonspacingMark(codepoint);
-        const mark = unicode.isUnicodeMark(codepoint);
-        info.fallback = .{
-            .class = if (nonspacing and !unicode.isDefaultIgnorable(codepoint)) 3 else 1,
-            .unicode_mark = mark,
-            .nonspacing_mark = nonspacing,
-        };
-        const class = if (mark) common.combiningClassOf(info) else 0;
-        info.fallback_ccc = if (recategorize_marks and nonspacing) recategorize(codepoint, class) else class;
+        if (!info.fallback.props_pinned) {
+            pinProps(info, codepoint);
+            info.fallback.props_pinned = false;
+            if (info.fallback.unicode_mark) info.fallback_ccc = common.combiningClassOf(info);
+        }
+        if (recategorize_marks and info.fallback.nonspacing_mark) info.fallback_ccc = recategorize(codepoint, info.fallback_ccc);
     }
+}
+
+/// hb reads unicode props before preprocessing, so a glyph whose `codepoint`
+/// is about to stop reflecting them keeps those of `props_codepoint`.
+pub fn pinProps(info: *GlyphInfo, props_codepoint: u21) void {
+    const nonspacing = unicode.isNonspacingMark(props_codepoint);
+    const mark = unicode.isUnicodeMark(props_codepoint);
+    info.fallback = .{
+        .class = if (nonspacing and !unicode.isDefaultIgnorable(props_codepoint)) 3 else 1,
+        .unicode_mark = mark,
+        .nonspacing_mark = nonspacing,
+        .props_pinned = true,
+    };
+    info.fallback_ccc = if (mark) unicode.modifiedCombiningClass(props_codepoint) else 0;
+}
+
+/// hb's _hb_glyph_info_set_variation_selector and set_aat_deleted: general category Format.
+pub fn pinFormatProps(info: *GlyphInfo) void {
+    pinProps(info, 0x00AD);
 }
 
 /// hb's recategorize_combining_class, over hb's modified class numbers.
@@ -125,27 +141,42 @@ const Context = struct {
             };
         }
         const gvar_data = self.font.tableData("gvar".*) orelse &[_]u8{};
-        const outline = if (gvar_data.len != 0) blk: {
-            const gvar_header = parsing.Table.gvar.parseHeader(gvar_data) catch return null;
-            break :blk glyf_table.outlineVaried(self.allocator, glyf, loca, loc_format, self.metrics.hmtx, self.metrics.number_of_h_metrics, gvar_header, gvar_data, glyph_id, self.normalized_coords) catch |err| return outOfMemoryOrNull(err);
-        } else glyf_table.outline(self.allocator, glyf, loca, loc_format, glyph_id) catch |err| return outOfMemoryOrNull(err);
-        defer self.allocator.free(outline.points);
-        defer self.allocator.free(outline.end_points_of_contours);
-        if (outline.points.len == 0) return .{ .x_bearing = 0, .y_bearing = 0, .width = 0, .height = 0 };
-        var x_min: i32 = std.math.maxInt(i32);
-        var y_min: i32 = std.math.maxInt(i32);
-        var x_max: i32 = std.math.minInt(i32);
-        var y_max: i32 = std.math.minInt(i32);
-        for (outline.points) |point| {
-            x_min = @min(x_min, point.x);
-            y_min = @min(y_min, point.y);
-            x_max = @max(x_max, point.x);
-            y_max = @max(y_max, point.y);
+        if (gvar_data.len == 0) {
+            const outline = glyf_table.outline(self.allocator, glyf, loca, loc_format, glyph_id) catch |err| return outOfMemoryOrNull(err);
+            defer self.allocator.free(outline.points);
+            defer self.allocator.free(outline.end_points_of_contours);
+            if (outline.points.len == 0) return .{ .x_bearing = 0, .y_bearing = 0, .width = 0, .height = 0 };
+            var x_min: i32 = std.math.maxInt(i32);
+            var y_min: i32 = std.math.maxInt(i32);
+            var x_max: i32 = std.math.minInt(i32);
+            var y_max: i32 = std.math.minInt(i32);
+            for (outline.points) |point| {
+                x_min = @min(x_min, point.x);
+                y_min = @min(y_min, point.y);
+                x_max = @max(x_max, point.x);
+                y_max = @max(y_max, point.y);
+            }
+            if (x_min >= x_max or y_min >= y_max) return .{ .x_bearing = 0, .y_bearing = 0, .width = 0, .height = 0 };
+            return .{ .x_bearing = x_min, .y_bearing = y_max, .width = x_max - x_min, .height = y_min - y_max };
         }
-        if (x_min >= x_max or y_min >= y_max) return .{ .x_bearing = 0, .y_bearing = 0, .width = 0, .height = 0 };
-        return .{ .x_bearing = x_min, .y_bearing = y_max, .width = x_max - x_min, .height = y_min - y_max };
+        const gvar_header = parsing.Table.gvar.parseHeader(gvar_data) catch return null;
+        const bounds = glyf_table.boundsVaried(self.allocator, glyf, loca, loc_format, self.metrics.hmtx, self.metrics.number_of_h_metrics, gvar_header, gvar_data, glyph_id, self.normalized_coords) catch |err| return outOfMemoryOrNull(err);
+        // hb's contour_bounds_t.
+        if (bounds.x_min >= bounds.x_max or bounds.y_min >= bounds.y_max) return .{ .x_bearing = 0, .y_bearing = 0, .width = 0, .height = 0 };
+        const x_bearing = @round(bounds.x_min);
+        const y_bearing = @round(bounds.y_max);
+        return .{
+            .x_bearing = clampedExtent(x_bearing),
+            .y_bearing = clampedExtent(y_bearing),
+            .width = clampedExtent(@round(bounds.x_max - x_bearing)),
+            .height = clampedExtent(@round(bounds.y_min - y_bearing)),
+        };
     }
 };
+
+fn clampedExtent(value: f64) i32 {
+    return @intFromFloat(std.math.clamp(value, -max_extents_coordinate, max_extents_coordinate));
+}
 
 fn outOfMemoryOrNull(err: anyerror) error{OutOfMemory}!?Extents {
     return if (err == error.OutOfMemory) error.OutOfMemory else null;

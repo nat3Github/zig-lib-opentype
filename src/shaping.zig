@@ -244,6 +244,8 @@ pub const Plan = struct {
     fallback_glyph_classes: bool,
     fallback_mark_positioning: bool,
     adjust_mark_positioning_when_zeroing: bool,
+    /// hb_script_get_horizontal_direction: null when the script runs either way.
+    native_direction: ?Direction,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -257,7 +259,6 @@ pub const Plan = struct {
         const cmap: ?parsing.Table.cmap.Resolved = if (font.tableData(.{ 'c', 'm', 'a', 'p' })) |d| parsing.Table.cmap.resolve(d) else null;
 
         var is_hangul = containsTag(script_tags, hang_script_tag);
-        var is_arabic = containsTag(script_tags, arab_script_tag) or containsTag(script_tags, syrc_script_tag);
         var is_thai = containsTag(script_tags, thai_script_tag);
         var is_lao = containsTag(script_tags, lao_script_tag);
         var is_khmer = containsTag(script_tags, khmr_script_tag);
@@ -280,6 +281,11 @@ pub const Plan = struct {
         // resolves to DFLT/latn, so `null` must NOT gate off the complex shaper
         // (a bare cmap-only test font still gets Indic/USE reordering in hb).
         const gsub_script = map_builder.chosen_script[0];
+        // hb_ot_shaper_categorize: Syriac needs a real GSUB script, and
+        // vertical text gets the default shaper.
+        const gsub_is_dflt = gsub_script != null and std.mem.eql(u8, &gsub_script.?, &tag_dflt_script);
+        const horizontal = direction == .left_to_right or direction == .right_to_left;
+        var is_arabic = horizontal and (containsTag(script_tags, arab_script_tag) or (containsTag(script_tags, syrc_script_tag) and !gsub_is_dflt));
         const gsub_is_dflt_or_latn = gsub_script != null and
             (std.mem.eql(u8, &gsub_script.?, &tag_dflt_script) or
                 std.mem.eql(u8, &gsub_script.?, &tag_latn_script));
@@ -311,14 +317,9 @@ pub const Plan = struct {
         // the dumber shaper, so legacy `kern` still follows the original one.
         const script_fallback_position = !(indic_config != null or is_khmer or is_myanmar or is_thai or is_lao or is_use);
         if (morx != null) {
-            // hb_ot_shaper_categorize's Arabic case: Syriac needs a real GSUB
-            // script, and vertical text gets the default shaper.
-            const horizontal = direction == .left_to_right or direction == .right_to_left;
-            const gsub_is_dflt = gsub_script != null and std.mem.eql(u8, &gsub_script.?, &tag_dflt_script);
-            const arabic_shaper = is_arabic and horizontal and (containsTag(script_tags, arab_script_tag) or !gsub_is_dflt);
             // hb_ot_shape_planner_t: https://github.com/harfbuzz/harfbuzz/issues/1528
-            is_dumber = arabic_shaper or is_hangul or is_thai or is_lao or is_khmer or is_myanmar or is_use or indic_config != null or
-                containsTag(script_tags, .{ 'h', 'e', 'b', 'r' });
+            is_dumber = is_arabic or is_hangul or is_thai or is_lao or is_khmer or is_myanmar or is_use or indic_config != null or
+                containsTag(script_tags, hebr_script_tag);
             is_arabic = false;
             is_hangul = false;
             is_thai = false;
@@ -395,16 +396,21 @@ pub const Plan = struct {
 
         // hb_ot_shape_plan_t::init0: legacy kern runs when GPOS doesn't kern
         // and the shaper does fallback positioning.
-        const has_gpos_kern = font.tableData(map_mod.table_tag_gpos) != null and map.getFeatureIndex(1, tag_kern) != null;
         const kern_data = font.tableData(tag_kern);
         // Under morx hb_ot_shape_plan_t picks kerx over both GPOS and kern.
         // kerx itself isn't ported, so such a font gets neither.
         const morx_uses_kerx = morx != null and aat_mod.hasKerx(font);
+        // The Hebrew shaper's gpos_tag: GPOS only counts if it was written
+        // for Hebrew. https://github.com/harfbuzz/harfbuzz/issues/347
+        const is_hebrew_shaper = morx == null and containsTag(script_tags, hebr_script_tag);
+        const gpos_script = map_builder.chosen_script[1];
+        const gpos_disabled = is_hebrew_shaper and !(gpos_script != null and std.mem.eql(u8, &gpos_script.?, &hebr_script_tag));
+        const apply_gpos = !morx_uses_kerx and !gpos_disabled and font.tableData(map_mod.table_tag_gpos) != null;
+        const has_gpos_kern = apply_gpos and map.getFeatureIndex(1, tag_kern) != null;
         const apply_kern = script_fallback_position and !has_gpos_kern and !morx_uses_kerx and
             (direction == .left_to_right or direction == .right_to_left) and
             kern_data != null and parsing.Table.kern.iterate(kern_data.?) != null;
 
-        const apply_gpos = !morx_uses_kerx and font.tableData(map_mod.table_tag_gpos) != null;
         const has_cross_kerning = apply_kern and blk: {
             var subtables = parsing.Table.kern.iterate(kern_data.?).?;
             while (subtables.next()) |subtable| {
@@ -437,6 +443,7 @@ pub const Plan = struct {
             .fallback_mark_positioning = adjust_marks and script_fallback_position,
             // hb: Apple Color Emoji assumes this isn't done when forming emoji sequences.
             .adjust_mark_positioning_when_zeroing = adjust_marks and morx == null,
+            .native_direction = nativeDirection(script_tags),
         };
     }
 
@@ -608,6 +615,11 @@ fn shapeWithPlanImpl(
     appendCodepointsFormingClusters(&buffer, codepoints, map.global_mask);
     buffer.enter();
 
+    // Everything below follows hb's buffer->props.direction; the plan and
+    // mirroring keep the requested direction, hb's target_direction.
+    const target_direction = direction;
+    const buffer_direction = ensureNativeDirection(&buffer, target_direction, plan.native_direction, codepoints);
+
     const cmap = plan.cmap;
     const indic_config = plan.indic_config;
     const is_hangul = plan.is_hangul;
@@ -625,7 +637,7 @@ fn shapeWithPlanImpl(
     if (is_hangul) try preprocessHangul(font, &buffer, cmap);
     if (is_thai or is_lao) try preprocessTextThai(&buffer, cmap, is_thai, map.found_script[0]);
     if (indic_config != null or is_use) try preprocessVowelConstraints(&buffer, script_tags);
-    if (direction == .right_to_left or direction == .bottom_to_top) mirrorChars(&buffer, cmap, map.get1Mask(tag_rtlm));
+    if (target_direction == .right_to_left or target_direction == .bottom_to_top) mirrorChars(&buffer, cmap, map.get1Mask(tag_rtlm));
 
     // Each hb shaper's `normalization_preference`; see normalize()'s doc.
     const normalization_mode: normalize_mod.Mode = if (indic_config != null or is_khmer or is_myanmar or is_use)
@@ -635,13 +647,13 @@ fn shapeWithPlanImpl(
     else
         .composed_diacritics;
     const block_mark_recompose = indic_config != null or is_khmer or is_use;
-    const is_hebrew = !plan.is_dumber and containsTag(script_tags, .{ 'h', 'e', 'b', 'r' });
+    const is_hebrew = !plan.is_dumber and containsTag(script_tags, hebr_script_tag);
     // compose_hebrew's presentation-form fallback: only for legacy fonts
     // that have no GPOS 'mark' feature to position the points themselves.
     const hebrew_presentation_forms = is_hebrew and map.get1Mask(.{ 'm', 'a', 'r', 'k' }) == 0;
     try normalize(&buffer, cmap, &plan.caches.nominal_glyphs, normalization_mode, block_mark_recompose, if (indic_config != null) .indic else if (is_khmer) .khmer else .none, if (is_arabic) .arabic else if (is_hebrew) .hebrew else .none, hebrew_presentation_forms);
 
-    setupMasksFraction(&buffer, map, direction);
+    setupMasksFraction(&buffer, map, buffer_direction);
 
     if (is_hangul) setupMasksHangul(&buffer, map);
     if (is_arabic) setupMasksArabic(&buffer, map);
@@ -668,10 +680,10 @@ fn shapeWithPlanImpl(
     if (plan.morx) |*morx| {
         apply_mod.resetGlyphClasses(buffer.info.items);
         buffer.updateDigest();
-        try aat_mod.substitute(morx, &buffer, direction);
+        try aat_mod.substitute(morx, &buffer, buffer_direction);
         if (plan.apply_gpos) buffer.removeAatDeleted();
     } else {
-        try applyGsub(font, map, gdef_classdef, &buffer, direction, indic_config, cmap, &plan.caches.consonant_positions);
+        try applyGsub(font, map, gdef_classdef, &buffer, buffer_direction, indic_config, cmap, &plan.caches.consonant_positions);
     }
     try buffer.clearPositions();
     applyDefaultHorizontalAdvances(font, &buffer, cmap, normalized_coords);
@@ -681,34 +693,34 @@ fn shapeWithPlanImpl(
     // USE and Myanmar zero them *before* GPOS, everything else after.
     const zero_marks_early = is_use or is_myanmar;
     const zero_marks_late = plan.zero_marks and !(zero_marks_early or is_hangul or is_khmer or indic_config != null);
-    const adjust_offsets_when_zeroing = plan.adjust_mark_positioning_when_zeroing and (direction == .left_to_right or direction == .top_to_bottom);
+    const adjust_offsets_when_zeroing = plan.adjust_mark_positioning_when_zeroing and (buffer_direction == .left_to_right or buffer_direction == .top_to_bottom);
     if (zero_marks_early) zeroMarkWidthsByGdef(&buffer, gdef_classdef, adjust_offsets_when_zeroing);
     if (plan.apply_gpos) {
         buffer.updateDigest();
         var stage: u32 = 0;
         while (stage < map.stageCount(1)) : (stage += 1) {
-            try applyStage(font, map, 1, gdef_classdef, &buffer, direction, stage);
+            try applyStage(font, map, 1, gdef_classdef, &buffer, buffer_direction, stage);
         }
     }
-    if (plan.kern_data) |kern_data| apply_mod.applyLegacyKern(kern_data, &buffer, gdef_classdef, map.getMask(tag_kern).mask, direction);
+    if (plan.kern_data) |kern_data| apply_mod.applyLegacyKern(kern_data, &buffer, gdef_classdef, map.getMask(tag_kern).mask, buffer_direction);
     if (zero_marks_late) zeroMarkWidthsByGdef(&buffer, gdef_classdef, adjust_offsets_when_zeroing);
     // hb_ot_position_complex: ignorables lose their advance before mark
     // offsets are resolved, so a mark past one still lands on its base.
-    zeroDefaultIgnorableAdvances(&buffer, direction);
-    finishGposOffsets(&buffer, direction);
+    zeroDefaultIgnorableAdvances(&buffer, buffer_direction);
+    finishGposOffsets(&buffer, buffer_direction);
     if (plan.fallback_mark_positioning) if (apply_mod.HorizontalMetrics.init(font, normalized_coords)) |metrics| {
-        try fallback_mod.positionMarks(allocator, font, &metrics, normalized_coords, &buffer, direction, adjust_offsets_when_zeroing);
+        try fallback_mod.positionMarks(allocator, font, &metrics, normalized_coords, &buffer, buffer_direction, adjust_offsets_when_zeroing);
     };
 
     // hb-ot-shape.cc hb_ot_position(): backward directions are shaped in
     // logical order and flipped to visual order as the final position step.
-    if (direction == .right_to_left or direction == .bottom_to_top) buffer.reverse();
+    if (buffer_direction == .right_to_left or buffer_direction == .bottom_to_top) buffer.reverse();
 
     // hb_ot_substitute_post: runs on the positioned, visual-order buffer.
     buffer.removeAatDeleted();
     hideDefaultIgnorables(&buffer, cmap);
     if (is_arabic) if (apply_mod.HorizontalMetrics.init(font, normalized_coords)) |metrics| {
-        try arabic_mod.applyStch(&buffer, direction == .right_to_left, &metrics);
+        try arabic_mod.applyStch(&buffer, buffer_direction == .right_to_left, &metrics);
     };
 
     if (item) |it| retainItemGlyphs(&buffer, it);
@@ -716,6 +728,51 @@ fn shapeWithPlanImpl(
     return buffer;
 }
 
+/// hb-common.cc `hb_script_get_horizontal_direction`, over OpenType script tags.
+fn nativeDirection(script_tags: []const Tag) ?Direction {
+    if (script_tags.len == 0) return null;
+    const right_to_left_scripts = [_]Tag{
+        "arab".*, "hebr".*, "syrc".*, "thaa".*, "cprt".*, "khar".*, "phnx".*, "nko ".*, "lydi".*,
+        "avst".*, "armi".*, "phli".*, "prti".*, "sarb".*, "orkh".*, "samr".*, "mand".*, "merc".*,
+        "mero".*, "mani".*, "mend".*, "nbat".*, "narb".*, "palm".*, "phlp".*, "hatr".*, "adlm".*,
+        "rohg".*, "sogo".*, "sogd".*, "elym".*, "chrs".*, "yezi".*, "ougr".*, "gara".*, "sidt".*,
+    };
+    const either_way_scripts = [_]Tag{ "hung".*, "ital".*, "runr".*, "tfng".*, "DFLT".* };
+    for (script_tags) |tag| {
+        if (containsTag(&right_to_left_scripts, tag)) return .right_to_left;
+        if (containsTag(&either_way_scripts, tag)) return null;
+    }
+    return .left_to_right;
+}
+
+/// Ported from `hb_ensure_native_direction`: shaping always runs in the
+/// script's own direction, so a run requested the other way has its graphemes
+/// reversed first. Returns the direction the buffer now holds.
+fn ensureNativeDirection(buffer: *Buffer, direction: Direction, script_direction: ?Direction, codepoints: []const u21) Direction {
+    const reversed: Direction = switch (direction) {
+        .left_to_right => .right_to_left,
+        .right_to_left => .left_to_right,
+        .top_to_bottom => return direction,
+        .bottom_to_top => .top_to_bottom,
+    };
+    if (direction == .left_to_right or direction == .right_to_left) {
+        const native = script_direction orelse return direction;
+        if (native == direction) return direction;
+        // Digits and flags in a right-to-left script stay left-to-right: hb #501, #3314.
+        if (direction == .left_to_right) {
+            var found_number_or_flag = false;
+            const has_letter = for (codepoints) |codepoint| {
+                if (unicode.isLetter(codepoint)) break true;
+                if (unicode.isDecimalNumber(codepoint) or (codepoint >= 0x1F1E6 and codepoint <= 0x1F1FF)) found_number_or_flag = true;
+            } else false;
+            if (found_number_or_flag and !has_letter) return direction;
+        }
+    }
+    buffer.reverseClusters();
+    return reversed;
+}
+
+const hebr_script_tag = Tag{ 'h', 'e', 'b', 'r' };
 const tag_rtlm = Tag{ 'r', 't', 'l', 'm' };
 const tag_kern = Tag{ 'k', 'e', 'r', 'n' };
 const tag_frac = Tag{ 'f', 'r', 'a', 'c' };

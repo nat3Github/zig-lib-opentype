@@ -22,7 +22,6 @@ const indic_values = indic_mod.indic_values;
 const indic_u8 = indic_mod.indic_u8;
 const indicGetCategories = indic_mod.indicGetCategories;
 const isIndicJoiner = indic_mod.isIndicJoiner;
-const indicSortByPosition = indic_mod.indicSortByPosition;
 const ip_pre_c = indic_mod.ip_pre_c;
 const ip_pre_m = indic_mod.ip_pre_m;
 const ip_base_c = indic_mod.ip_base_c;
@@ -293,7 +292,7 @@ fn reorderMyanmarSyllable(buffer: *Buffer, start: usize, end: usize) void {
         info[i].indic_position = pos;
     }
 
-    indicSortByPosition(info, start, end);
+    buffer.sortByIndicPosition(start, end);
 
     var first_left_matra = end;
     var last_left_matra = end;

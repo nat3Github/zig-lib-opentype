@@ -2254,17 +2254,7 @@ pub fn hideDefaultIgnorables(buffer: *Buffer, cmap: ?Cmap) void {
         }
         return;
     };
-    const with_positions = buffer.pos.items.len == buffer.info.items.len;
-    var kept: usize = 0;
-    for (buffer.info.items, 0..) |info, i| {
-        if (common.isIgnorable(info)) continue;
-        buffer.info.items[kept] = info;
-        if (with_positions) buffer.pos.items[kept] = buffer.pos.items[i];
-        kept += 1;
-    }
-    buffer.info.shrinkRetainingCapacity(kept);
-    if (with_positions) buffer.pos.shrinkRetainingCapacity(kept);
-    buffer.idx = @min(buffer.idx, kept);
+    buffer.deleteGlyphsInplace(common.isIgnorable);
 }
 
 /// Ported from hb-ot-shape.cc's `hb_ot_zero_width_default_ignorables`: runs
@@ -2296,6 +2286,8 @@ pub const table_tag_hvar = Tag{ 'H', 'V', 'A', 'R' };
 pub const HorizontalMetrics = struct {
     hmtx: []const u8,
     number_of_h_metrics: u16,
+    /// hb's num_bearings: past it (morx's deleted glyph 0xFFFF) a glyph has no advance.
+    number_of_bearings: u32,
     hvar: ?[]const u8,
     normalized_coords: []const f32,
     /// Evaluated once per buffer rather than once per glyph -- the region
@@ -2305,9 +2297,12 @@ pub const HorizontalMetrics = struct {
     pub fn init(font: parsing.Font, normalized_coords: []const f32) ?HorizontalMetrics {
         const hhea_data = font.tableData(table_tag_hhea) orelse return null;
         const hhea = parsing.Table.hhea.parse(hhea_data) catch return null;
+        const hmtx = font.tableData(table_tag_hmtx) orelse return null;
+        const long_metrics: u32 = @min(hhea.number_of_h_metrics, hmtx.len / 4);
         var self: HorizontalMetrics = .{
-            .hmtx = font.tableData(table_tag_hmtx) orelse return null,
+            .hmtx = hmtx,
             .number_of_h_metrics = hhea.number_of_h_metrics,
+            .number_of_bearings = long_metrics + @as(u32, @intCast((hmtx.len - long_metrics * 4) / 2)),
             .hvar = if (normalized_coords.len != 0) font.tableData(table_tag_hvar) else null,
             .normalized_coords = normalized_coords,
         };
@@ -2321,6 +2316,7 @@ pub const HorizontalMetrics = struct {
     }
 
     pub fn advance(self: *const HorizontalMetrics, glyph: u32) i32 {
+        if (glyph >= self.number_of_bearings) return 0;
         const glyph_id: u16 = @intCast(glyph & 0xFFFF);
         const advance_width: i32 = parsing.Table.hmtx.metricForGlyph(self.hmtx, glyph_id, self.number_of_h_metrics).advance_width;
         const hv = self.hvar orelse return advance_width;

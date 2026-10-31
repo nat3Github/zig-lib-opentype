@@ -137,7 +137,9 @@ pub const FallbackProps = packed struct(u8) {
     class: u3 = 0,
     unicode_mark: bool = false,
     nonspacing_mark: bool = false,
-    unused: u3 = 0,
+    /// `fallback.pinProps` set these: `fallback.prepare` leaves them alone.
+    props_pinned: bool = false,
+    unused: u2 = 0,
 };
 
 /// hb-unicode.hh's `space_t`. The `em_*` values double as the divisor of an
@@ -673,16 +675,25 @@ pub const Buffer = struct {
         self.skipGlyph();
     }
 
-    /// Ported from hb_buffer_t::delete_glyphs_inplace with hb's
-    /// is_deleted_glyph filter. Works with or without positions.
     pub fn removeAatDeleted(self: *Buffer) void {
         if (!self.has_aat_deleted) return;
+        self.deleteGlyphsInplace(struct {
+            fn filter(info: GlyphInfo) bool {
+                return info.is_aat_deleted;
+            }
+        }.filter);
+        self.has_aat_deleted = false;
+    }
+
+    /// Ported from hb_buffer_t::delete_glyphs_inplace. Works with or without
+    /// positions.
+    pub fn deleteGlyphsInplace(self: *Buffer, comptime filter: fn (GlyphInfo) bool) void {
         std.debug.assert(!self.have_output);
         self.idx = 0;
         const info = self.info.items;
         var kept: usize = 0;
         for (0..info.len) |i| {
-            if (info[i].is_aat_deleted) {
+            if (filter(info[i])) {
                 const cluster = info[i].cluster;
                 if (i + 1 < info.len and cluster == info[i + 1].cluster) continue;
                 if (kept != 0) {
@@ -705,7 +716,6 @@ pub const Buffer = struct {
         }
         self.info.shrinkRetainingCapacity(kept);
         if (self.have_positions) self.pos.shrinkRetainingCapacity(kept);
-        self.has_aat_deleted = false;
     }
 
     pub fn addMasks(self: *Buffer, mask: u32) void {
@@ -834,6 +844,22 @@ pub const Buffer = struct {
             var k = i;
             while (k > j) : (k -= 1) self.info.items[k] = self.info.items[k - 1];
             self.info.items[j] = moved;
+        }
+    }
+
+    /// hb_buffer_t::sort with compare_myanmar_order.
+    pub fn sortByIndicPosition(self: *Buffer, start: usize, end: usize) void {
+        var i = start + 1;
+        while (i < end) : (i += 1) {
+            const moved = self.info.items[i];
+            var j = i;
+            while (j > start and self.info.items[j - 1].indic_position > moved.indic_position) j -= 1;
+            if (i == j) continue;
+            self.mergeClusters(j, i + 1);
+            const merged = self.info.items[i];
+            var k = i;
+            while (k > j) : (k -= 1) self.info.items[k] = self.info.items[k - 1];
+            self.info.items[j] = merged;
         }
     }
 

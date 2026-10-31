@@ -639,6 +639,12 @@ fn initialReorderingSyllable(plan: IndicPlan, buffer: *Buffer, start: usize, end
         }
     }
 
+    // hb keeps each glyph's pre-sort offset in syllable() for the merge below.
+    const syllable = info[start].indic_syllable;
+    const track_moves = !plan.is_old_spec and end - start <= 127;
+    if (track_moves) for (info[start..end], 0..) |*glyph, offset| {
+        glyph.indic_syllable = @intCast(offset);
+    };
     indicSortByPosition(info, start, end);
 
     base = end;
@@ -667,10 +673,27 @@ fn initialReorderingSyllable(plan: IndicPlan, buffer: *Buffer, start: usize, end
             }
         }
     }
-    // hb only merges the post-base run when the sort actually moved things
-    // across the base; this port takes hb's own old-spec/long-syllable
-    // shortcut of merging it unconditionally.
-    buffer.mergeClusters(base, end);
+    if (!track_moves) {
+        buffer.mergeClusters(base, end);
+    } else {
+        // hb #2272: only what the sort moved is merged, walking each permutation cycle.
+        var i = base;
+        while (i < end) : (i += 1) {
+            if (info[i].indic_syllable == 255) continue;
+            var min = i;
+            var max = i;
+            var j = start + info[i].indic_syllable;
+            while (j != i) {
+                min = @min(min, j);
+                max = @max(max, j);
+                const next = start + info[j].indic_syllable;
+                info[j].indic_syllable = 255;
+                j = next;
+            }
+            buffer.mergeClusters(@max(base, min), max + 1);
+        }
+    }
+    for (info[start..end]) |*glyph| glyph.indic_syllable = syllable;
 
     {
         var i = start;

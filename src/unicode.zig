@@ -2445,6 +2445,11 @@ pub fn isArabicWordCategory(codepoint: u21) bool {
     return packedContains(&tables.arabic_word_ranges, codepoint);
 }
 
+/// General_Category L*.
+pub fn isLetter(codepoint: u21) bool {
+    return packedContains(&tables.letter_ranges, codepoint);
+}
+
 /// General_Category Nd.
 pub fn isDecimalNumber(codepoint: u21) bool {
     return packedContains(&tables.decimal_number_ranges, codepoint);

@@ -3,6 +3,7 @@ const std = @import("std");
 const parsing = @import("../parsing.zig");
 const unicode = @import("../unicode.zig");
 const common = @import("common.zig");
+const fallback_mod = @import("fallback.zig");
 const Buffer = common.Buffer;
 const Cmap = common.Cmap;
 const GlyphInfo = common.GlyphInfo;
@@ -238,6 +239,7 @@ fn handleVariationSelectorCluster(ctx: *NormalizeContext, buffer: *Buffer, end: 
             try buffer.replaceGlyphs(2, &.{base});
         } else {
             try nextChar(buffer, nominalOrNotdef(ctx, buffer));
+            fallback_mod.pinFormatProps(buffer.curPtr(0));
             try nextChar(buffer, nominalOrNotdef(ctx, buffer));
         }
         while (buffer.idx < end and unicode.isVariationSelector(@intCast(buffer.cur(0).codepoint))) {
