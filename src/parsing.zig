@@ -559,9 +559,12 @@ pub const Table = struct {
 
         pub fn parse(data: []const u8) Font.ParseError!head {
             if (data.len < 54) return error.InvalidTableFormat;
+            // FT's sfnt_load_face rejects the font outside this range.
+            const units_per_em = std.mem.readInt(u16, data[18..][0..2], .big);
+            if (units_per_em < 16 or units_per_em > 16384) return error.InvalidTableFormat;
             return .{
                 .flags = std.mem.readInt(u16, data[16..][0..2], .big),
-                .units_per_em = std.mem.readInt(u16, data[18..][0..2], .big),
+                .units_per_em = units_per_em,
                 .index_to_loc_format = std.mem.readInt(i16, data[50..][0..2], .big),
             };
         }
@@ -2213,6 +2216,7 @@ pub const Table = struct {
             if (number_of_contours >= 0) {
                 const raw = try decodeSimpleGlyph(alloc, &cursor, number_of_contours);
                 defer alloc.free(raw.points);
+                errdefer alloc.free(raw.end_points_of_contours);
 
                 const n_real = raw.points.len;
                 const extended = try alloc.alloc(gvar.Point2, n_real + 4);
@@ -3071,6 +3075,11 @@ pub const Table = struct {
                     .default_value = fixedToF32(std.mem.readInt(i32, data[pos + 8 ..][0..4], .big)),
                     .max_value = fixedToF32(std.mem.readInt(i32, data[pos + 12 ..][0..4], .big)),
                 };
+                // FT's TT_Get_MM_Var: inconsistent limits pin the axis to its default.
+                if (a.min_value > a.default_value or a.default_value > a.max_value) {
+                    a.min_value = a.default_value;
+                    a.max_value = a.default_value;
+                }
             }
             return result;
         }
