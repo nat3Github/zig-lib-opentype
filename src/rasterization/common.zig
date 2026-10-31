@@ -197,6 +197,11 @@ pub fn roundedPpem(ppem: f32) u16 {
     return @intFromFloat(@min(@round(ppem), std.math.maxInt(u16)));
 }
 
+/// `ft_glyphslot_preset_bitmap`: an outline wider or taller than 16 ppem is unsuitable for rendering.
+pub fn maxBitmapDimension(ppem: f32) i64 {
+    return @min(max_bitmap_dimension, 16 * @as(i64, roundedPpem(ppem)));
+}
+
 /// The caller's ppem as an `FT_Set_Char_Size` 26.6 request, same clamp as
 /// `roundedPpem`. Unhinted scaling keeps the fraction, like FreeType's.
 pub fn ppem26Dot6(ppem: f32) i32 {
@@ -408,7 +413,7 @@ pub fn emboldenOutline(comptime P: type, points: []P, contour_ends: anytype, xst
 /// FreeType's raster caps glyphs at 16384px per side; past that a bitmap is
 /// certainly the product of a corrupt outline (or of hinting bytecode driving
 /// a point near maxInt(i32)), not something anyone wants drawn.
-const max_bitmap_dimension: i64 = 1 << 14;
+pub const max_bitmap_dimension: i64 = 1 << 14;
 /// Plus an area cap, so 16384x16384 can't ask the allocator for 256 MiB.
 const max_bitmap_pixels: i64 = 1 << 26;
 
@@ -420,14 +425,14 @@ pub const GridFit = struct {
     width: i32,
     height: i32,
 
-    pub fn compute(min_x: i32, min_y: i32, max_x: i32, max_y: i32) GridFit {
+    pub fn compute(min_x: i32, min_y: i32, max_x: i32, max_y: i32, max_dimension: i64) GridFit {
         const x_min_px = @as(i64, min_x) >> 6;
         const y_min_px = @as(i64, min_y) >> 6;
         const x_max_px = (@as(i64, max_x) + 63) >> 6;
         const y_max_px = (@as(i64, max_y) + 63) >> 6;
         const width = x_max_px - x_min_px;
         const height = y_max_px - y_min_px;
-        const too_big = width > max_bitmap_dimension or height > max_bitmap_dimension or
+        const too_big = width > max_dimension or height > max_dimension or
             width * height > max_bitmap_pixels;
         return .{
             .x_min_px = @intCast(x_min_px),
@@ -450,6 +455,7 @@ pub fn renderScaledPoints(
     embolden: i32,
     want_pixels: bool,
     coverage_lut: ?*const [256]u8,
+    max_dimension: i64,
 ) RasterizeError!Bitmap8bit {
     emboldenOutline(ScaledPoint, points, end_points_of_contours, embolden, embolden);
 
@@ -464,7 +470,7 @@ pub fn renderScaledPoints(
         cbox_max_y = @max(cbox_max_y, sp.p.y);
     }
 
-    const fit = GridFit.compute(cbox_min_x, cbox_min_y, cbox_max_x, cbox_max_y);
+    const fit = GridFit.compute(cbox_min_x, cbox_min_y, cbox_max_x, cbox_max_y, max_dimension);
     const x_min_px = fit.x_min_px;
     const y_min_px = cbox_min_y >> 6;
     const y_max_px = fit.y_max_px;
@@ -504,7 +510,7 @@ pub fn renderScaledPoints(
 /// and sweeps them into an AA coverage bitmap — the CFF/cubic analogue of
 /// `renderScaledPoints`, shared by `rasterizeCff` and `rasterizeCffHinted`
 /// once each has produced its own scaled segment list.
-pub fn renderScaledCffSegments(scratch_allocator: std.mem.Allocator, output_allocator: std.mem.Allocator, segments: []IScaledCffSegment, embolden: i32, want_pixels: bool, coverage_lut: ?*const [256]u8) RasterizeError!Bitmap8bit {
+pub fn renderScaledCffSegments(scratch_allocator: std.mem.Allocator, output_allocator: std.mem.Allocator, segments: []IScaledCffSegment, embolden: i32, want_pixels: bool, coverage_lut: ?*const [256]u8, max_dimension: i64) RasterizeError!Bitmap8bit {
     if (embolden != 0) try emboldenCffSegments(scratch_allocator, segments, embolden);
 
     var cbox_min_x: i32 = std.math.maxInt(i32);
@@ -523,7 +529,7 @@ pub fn renderScaledCffSegments(scratch_allocator: std.mem.Allocator, output_allo
         }
     }
 
-    const fit = GridFit.compute(cbox_min_x, cbox_min_y, cbox_max_x, cbox_max_y);
+    const fit = GridFit.compute(cbox_min_x, cbox_min_y, cbox_max_x, cbox_max_y, max_dimension);
     const x_min_px = fit.x_min_px;
     const y_min_px = cbox_min_y >> 6;
     const y_max_px = fit.y_max_px;

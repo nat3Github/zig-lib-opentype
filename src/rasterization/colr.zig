@@ -86,7 +86,9 @@ pub const ColrWalker = struct {
 
     pub fn drawGlyph(self: *ColrWalker, glyph_id: u16, matrix: Affine, paint: CoverageMaskFillSource) RasterizeColrError!void {
         if (paint == .solid and paint.solid.alpha <= 0) return;
+        errdefer paint.free(self.scratch_allocator);
         const bitmap = try self.outlineBitmap(glyph_id, matrix);
+        errdefer bitmap.deinit(self.scratch_allocator);
         if (bitmap.width == 0 or bitmap.rows == 0) {
             bitmap.deinit(self.scratch_allocator);
             paint.free(self.scratch_allocator);
@@ -307,11 +309,13 @@ pub const ColrWalker = struct {
                 defer self.scratch_allocator.free(backdrop_canvas.pixels_row_major);
 
                 const composited = try common.blendCanvases(self.scratch_allocator, backdrop_canvas, source_canvas, mode);
+                errdefer self.scratch_allocator.free(composited.pixels_row_major);
                 if (composited.width == 0 or composited.rows == 0) {
                     self.scratch_allocator.free(composited.pixels_row_major);
                     return;
                 }
                 const mask = try self.scratch_allocator.alloc(u8, @as(usize, composited.width) * composited.rows);
+                errdefer self.scratch_allocator.free(mask);
                 @memset(mask, 255);
                 try self.ops.append(self.scratch_allocator, .{
                     .bitmap = .{ .width = composited.width, .rows = composited.rows, .left = composited.left, .top = composited.top, .pixels_row_major = mask },
@@ -439,7 +443,7 @@ fn rasterizeGlyfAffine(alloc: Allocator, outline: parsing.Table.glyf.Outline, ma
         scaled_points[i] = .{ .p = sp, .on = pt.on_curve };
     }
 
-    return common.renderScaledPoints(alloc, alloc, scaled_points, outline.end_points_of_contours, 0, true, null);
+    return common.renderScaledPoints(alloc, alloc, scaled_points, outline.end_points_of_contours, 0, true, null, common.max_bitmap_dimension);
 }
 
 /// Same pipeline as `rasterizeCff`, under an arbitrary `Affine` — see
@@ -489,7 +493,7 @@ fn rasterizeCffAffine(alloc: Allocator, outline: parsing.Table.cff.Outline, matr
         }
     }
 
-    const fit = common.GridFit.compute(cbox_min_x, cbox_min_y, cbox_max_x, cbox_max_y);
+    const fit = common.GridFit.compute(cbox_min_x, cbox_min_y, cbox_max_x, cbox_max_y, common.max_bitmap_dimension);
     const x_min_px = fit.x_min_px;
     const y_min_px = cbox_min_y >> 6;
     const y_max_px = fit.y_max_px;

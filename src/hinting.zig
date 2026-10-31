@@ -355,15 +355,25 @@ pub const Interpreter = struct {
     period: i32 = 64,
 
     pub fn init(allocator: std.mem.Allocator, limits: Limits) Error!Interpreter {
+        const stack = try allocator.alloc(i32, limits.max_stack);
+        errdefer allocator.free(stack);
+        const storage = try allocator.alloc(i32, limits.max_storage);
+        errdefer allocator.free(storage);
+        const storage_saved = try allocator.alloc(i32, limits.max_storage);
+        errdefer allocator.free(storage_saved);
+        const fdefs = try allocator.alloc(DefRecord, limits.max_function_defs);
+        errdefer allocator.free(fdefs);
+        const idefs = try allocator.alloc(DefRecord, limits.max_instruction_defs);
+        errdefer allocator.free(idefs);
         const self: Interpreter = .{
             .allocator = allocator,
             .limits = limits,
-            .stack = try allocator.alloc(i32, limits.max_stack),
-            .storage = try allocator.alloc(i32, limits.max_storage),
-            .storage_saved = try allocator.alloc(i32, limits.max_storage),
+            .stack = stack,
+            .storage = storage,
+            .storage_saved = storage_saved,
             .cvt = &.{},
-            .fdefs = try allocator.alloc(DefRecord, limits.max_function_defs),
-            .idefs = try allocator.alloc(DefRecord, limits.max_instruction_defs),
+            .fdefs = fdefs,
+            .idefs = idefs,
             .call_stack = try allocator.alloc(CallRecord, limits.max_call_depth),
         };
         @memset(self.storage, 0);

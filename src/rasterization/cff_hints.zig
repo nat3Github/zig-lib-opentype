@@ -1779,6 +1779,8 @@ pub const interp = struct {
                     },
                     26 => { // vvcurveto
                         const count1 = self.sp;
+                        // One operand reads past the stack; cf2_stack_getReal fails the glyph.
+                        if (count1 == 1) return error.InvalidCharstring;
                         const count = count1 & ~@as(usize, 2);
                         var i: usize = count1 - count;
                         while (i < count) {
@@ -1801,6 +1803,8 @@ pub const interp = struct {
                     },
                     27 => { // hhcurveto
                         const count1 = self.sp;
+                        // One operand reads past the stack; cf2_stack_getReal fails the glyph.
+                        if (count1 == 1) return error.InvalidCharstring;
                         const count = count1 & ~@as(usize, 2);
                         var i: usize = count1 - count;
                         while (i < count) {
@@ -1823,6 +1827,8 @@ pub const interp = struct {
                     },
                     30, 31 => { // vhcurveto, hvcurveto
                         const count1 = self.sp;
+                        // One operand reads past the stack; cf2_stack_getReal fails the glyph.
+                        if (count1 == 1) return error.InvalidCharstring;
                         const count = count1 & ~@as(usize, 2);
                         var i: usize = count1 - count;
                         var alternate = b0 == 31;
@@ -2099,7 +2105,8 @@ pub fn fixedAbs(x: Fixed) Fixed {
 
 pub fn doubleToFixed(f: f64) Fixed {
     const rounding: f64 = if (f >= 0) 0.5 else -0.5;
-    return @intFromFloat(f * 65536.0 + rounding);
+    // Private DICT values are font data: out of range saturates to +-0x7FFFFFFF like cff_parse_real.
+    return @max(-0x7FFFFFFF, std.math.lossyCast(Fixed, f * 65536.0 + rounding));
 }
 
 /// `a * b`, rounded to nearest (round-half-away-from-zero on the true

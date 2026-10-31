@@ -133,7 +133,7 @@ pub fn rasterizeCffOutline(
         }
     }
 
-    return common.renderScaledCffSegments(alloc, output_allocator, scaled, embolden, want_pixels, coverage_lut);
+    return common.renderScaledCffSegments(alloc, output_allocator, scaled, embolden, want_pixels, coverage_lut, common.maxBitmapDimension(ppem));
 }
 
 pub const CffHintError = RasterizeError || cff_hint.interp.InterpError || parsing.Font.ParseError;
@@ -210,7 +210,7 @@ pub fn rasterizeCffOutlineHintedWithContext(
         };
     }
 
-    return common.renderScaledCffSegments(alloc, output_allocator, scaled, embolden, want_pixels, coverage_lut);
+    return common.renderScaledCffSegments(alloc, output_allocator, scaled, embolden, want_pixels, coverage_lut, common.maxBitmapDimension(ppem));
 }
 
 pub fn rasterizeTrueTypeGlyfOutline(
@@ -238,7 +238,7 @@ pub fn rasterizeTrueTypeGlyfOutline(
         scaled_points[i] = .{ .p = .{ .x = sx, .y = sy }, .on = pt.on_curve };
     }
 
-    return common.renderScaledPoints(alloc, output_allocator, scaled_points, outline.end_points_of_contours, embolden, want_pixels, coverage_lut);
+    return common.renderScaledPoints(alloc, output_allocator, scaled_points, outline.end_points_of_contours, embolden, want_pixels, coverage_lut, common.maxBitmapDimension(ppem));
 }
 
 pub const HintError = RasterizeError || hinting.Error || parsing.Font.ParseError;
@@ -587,7 +587,7 @@ pub fn rasterizeGlyfHinted(
         scaled_point.* = .{ .p = .{ .x = p.x - pp1_x, .y = p.y }, .on = (tag & hinting.on_curve) != 0 };
     }
 
-    return common.renderScaledPoints(alloc, output_allocator, scaled_points, hinted.contours.items, embolden, want_pixels, coverage_lut);
+    return common.renderScaledPoints(alloc, output_allocator, scaled_points, hinted.contours.items, embolden, want_pixels, coverage_lut, common.maxBitmapDimension(@floatFromInt(interp.cur_ppem)));
 }
 
 pub const VerticalOrigin = struct {
@@ -627,6 +627,7 @@ fn resizeImageBilinear(alloc: Allocator, src: parsing.png.Image, new_width: u32,
         return .{ .width = 0, .height = 0, .pixels = try alloc.alloc(u8, 0) };
     }
     const pixels = try alloc.alloc(u8, @as(usize, new_width) * new_height * 4);
+    errdefer alloc.free(pixels);
     const src_w_f: f32 = @floatFromInt(src.width);
     const src_h_f: f32 = @floatFromInt(src.height);
     const dst_w_f: f32 = @floatFromInt(new_width);
