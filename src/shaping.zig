@@ -7,6 +7,7 @@ const metrics_mod = @import("shaping/metrics.zig");
 const map_mod = @import("shaping/map.zig");
 const apply_mod = @import("shaping/apply.zig");
 const arabic_fallback_mod = @import("shaping/arabic_fallback.zig");
+const aat_mod = @import("shaping/aat.zig");
 const normalize_mod = @import("shaping/normalize.zig");
 const hangul_mod = @import("shaping/hangul.zig");
 const arabic_mod = @import("shaping/arabic.zig");
@@ -232,6 +233,12 @@ pub const Plan = struct {
     is_use_arabic_joining: bool,
     /// The legacy `kern` table, when hb's plan would apply it.
     kern_data: ?[]const u8,
+    /// hb's `apply_morx`: morx runs in place of GSUB.
+    morx: ?aat_mod.Plan,
+    /// hb's _hb_ot_shaper_dumber: the complex shaper morx displaced.
+    is_dumber: bool,
+    apply_gpos: bool,
+    zero_marks: bool,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -244,11 +251,11 @@ pub const Plan = struct {
     ) (parsing.Font.ParseError || error{OutOfMemory})!Plan {
         const cmap: ?parsing.Table.cmap.Resolved = if (font.tableData(.{ 'c', 'm', 'a', 'p' })) |d| parsing.Table.cmap.resolve(d) else null;
 
-        const is_hangul = containsTag(script_tags, hang_script_tag);
-        const is_arabic = containsTag(script_tags, arab_script_tag) or containsTag(script_tags, syrc_script_tag);
-        const is_thai = containsTag(script_tags, thai_script_tag);
-        const is_lao = containsTag(script_tags, lao_script_tag);
-        const is_khmer = containsTag(script_tags, khmr_script_tag);
+        var is_hangul = containsTag(script_tags, hang_script_tag);
+        var is_arabic = containsTag(script_tags, arab_script_tag) or containsTag(script_tags, syrc_script_tag);
+        var is_thai = containsTag(script_tags, thai_script_tag);
+        var is_lao = containsTag(script_tags, lao_script_tag);
+        var is_khmer = containsTag(script_tags, khmr_script_tag);
 
         var map_builder = try MapBuilder.init(allocator, font, script_tags, language_tags, variations_index);
         defer map_builder.deinit();
@@ -272,8 +279,8 @@ pub const Plan = struct {
             (std.mem.eql(u8, &gsub_script.?, &tag_dflt_script) or
                 std.mem.eql(u8, &gsub_script.?, &tag_latn_script));
 
-        const indic_config = if (gsub_is_dflt_or_latn) null else findIndicConfig(script_tags);
-        const is_myanmar = containsTag(script_tags, mym2_script_tag) and
+        var indic_config = if (gsub_is_dflt_or_latn) null else findIndicConfig(script_tags);
+        var is_myanmar = containsTag(script_tags, mym2_script_tag) and
             !gsub_is_dflt_or_latn and
             !(gsub_script != null and std.mem.eql(u8, &gsub_script.?, &tag_mymr_script));
         var is_use = false;
@@ -292,6 +299,32 @@ pub const Plan = struct {
                 break;
             }
         }
+        var morx = try aat_mod.Plan.init(allocator, font, direction, extra_features);
+        errdefer if (morx) |*m| m.deinit(allocator);
+        var is_dumber = false;
+        // hb_ot_shape_planner_t reads fallback_position before the switch to
+        // the dumber shaper, so legacy `kern` still follows the original one.
+        const script_fallback_position = !(indic_config != null or is_khmer or is_myanmar or is_thai or is_lao or is_use);
+        if (morx != null) {
+            // hb_ot_shaper_categorize's Arabic case: Syriac needs a real GSUB
+            // script, and vertical text gets the default shaper.
+            const horizontal = direction == .left_to_right or direction == .right_to_left;
+            const gsub_is_dflt = gsub_script != null and std.mem.eql(u8, &gsub_script.?, &tag_dflt_script);
+            const arabic_shaper = is_arabic and horizontal and (containsTag(script_tags, arab_script_tag) or !gsub_is_dflt);
+            // hb_ot_shape_planner_t: https://github.com/harfbuzz/harfbuzz/issues/1528
+            is_dumber = arabic_shaper or is_hangul or is_thai or is_lao or is_khmer or is_myanmar or is_use or indic_config != null or
+                containsTag(script_tags, .{ 'h', 'e', 'b', 'r' });
+            is_arabic = false;
+            is_hangul = false;
+            is_thai = false;
+            is_lao = false;
+            is_khmer = false;
+            is_myanmar = false;
+            is_use = false;
+            is_use_arabic_joining = false;
+            indic_config = null;
+        }
+
         // hb_ot_shape_collect_features: rvrn gets a stage of its own ahead of
         // every shaper feature, so FeatureVariations can swap glyphs first.
         try map_builder.enableFeature(.{ 'r', 'v', 'r', 'n' }, .{}, 1);
@@ -357,10 +390,12 @@ pub const Plan = struct {
 
         // hb_ot_shape_plan_t::init0: legacy kern runs when GPOS doesn't kern
         // and the shaper does fallback positioning.
-        const script_fallback_position = !(indic_config != null or is_khmer or is_myanmar or is_thai or is_lao or is_use);
         const has_gpos_kern = font.tableData(map_mod.table_tag_gpos) != null and map.getFeatureIndex(1, tag_kern) != null;
         const kern_data = font.tableData(tag_kern);
-        const apply_kern = script_fallback_position and !has_gpos_kern and
+        // Under morx hb_ot_shape_plan_t picks kerx over both GPOS and kern.
+        // kerx itself isn't ported, so such a font gets neither.
+        const morx_uses_kerx = morx != null and aat_mod.hasKerx(font);
+        const apply_kern = script_fallback_position and !has_gpos_kern and !morx_uses_kerx and
             (direction == .left_to_right or direction == .right_to_left) and
             kern_data != null and parsing.Table.kern.iterate(kern_data.?) != null;
 
@@ -379,12 +414,17 @@ pub const Plan = struct {
             .is_use = is_use,
             .is_use_arabic_joining = is_use_arabic_joining,
             .kern_data = if (apply_kern) kern_data else null,
+            .morx = morx,
+            .is_dumber = is_dumber,
+            .apply_gpos = !morx_uses_kerx and font.tableData(map_mod.table_tag_gpos) != null,
+            .zero_marks = !is_dumber and !morx_uses_kerx,
         };
     }
 
     pub fn deinit(self: *Plan, allocator: std.mem.Allocator) void {
         self.map.deinit(allocator);
         if (self.gdef_classes) |d| allocator.free(d);
+        if (self.morx) |*m| m.deinit(allocator);
         allocator.destroy(self.caches);
         self.* = undefined;
     }
@@ -576,7 +616,7 @@ fn shapeWithPlanImpl(
     else
         .composed_diacritics;
     const block_mark_recompose = indic_config != null or is_khmer or is_use;
-    const is_hebrew = containsTag(script_tags, .{ 'h', 'e', 'b', 'r' });
+    const is_hebrew = !plan.is_dumber and containsTag(script_tags, .{ 'h', 'e', 'b', 'r' });
     // compose_hebrew's presentation-form fallback: only for legacy fonts
     // that have no GPOS 'mark' feature to position the points themselves.
     const hebrew_presentation_forms = is_hebrew and map.get1Mask(.{ 'm', 'a', 'r', 'k' }) == 0;
@@ -605,7 +645,14 @@ fn shapeWithPlanImpl(
             null,
     } else .{};
 
-    try applyGsub(font, map, gdef_classdef, &buffer, direction, indic_config, cmap, &plan.caches.consonant_positions);
+    if (plan.morx) |*morx| {
+        apply_mod.resetGlyphClasses(buffer.info.items);
+        buffer.updateDigest();
+        try aat_mod.substitute(morx, &buffer, direction);
+        if (plan.apply_gpos) buffer.removeAatDeleted();
+    } else {
+        try applyGsub(font, map, gdef_classdef, &buffer, direction, indic_config, cmap, &plan.caches.consonant_positions);
+    }
     try buffer.clearPositions();
     applyDefaultHorizontalAdvances(font, &buffer, cmap, normalized_coords);
     // hb-ot-shape.cc's `zero_width_marks` shaper property: the Indic,
@@ -613,9 +660,9 @@ fn shapeWithPlanImpl(
     // real advances on marks that GPOS 'dist'/abvm/blwm then positions),
     // USE and Myanmar zero them *before* GPOS, everything else after.
     const zero_marks_early = is_use or is_myanmar;
-    const zero_marks_late = !(zero_marks_early or is_hangul or is_khmer or indic_config != null);
+    const zero_marks_late = plan.zero_marks and !(zero_marks_early or is_hangul or is_khmer or indic_config != null);
     if (zero_marks_early) zeroMarkWidthsByGdef(&buffer, gdef_classdef);
-    {
+    if (plan.apply_gpos) {
         buffer.updateDigest();
         var stage: u32 = 0;
         while (stage < map.stageCount(1)) : (stage += 1) {
@@ -634,6 +681,7 @@ fn shapeWithPlanImpl(
     if (direction == .right_to_left or direction == .bottom_to_top) buffer.reverse();
 
     // hb_ot_substitute_post: runs on the positioned, visual-order buffer.
+    buffer.removeAatDeleted();
     hideDefaultIgnorables(&buffer, cmap);
     if (is_arabic) if (apply_mod.HorizontalMetrics.init(font, normalized_coords)) |metrics| {
         try arabic_mod.applyStch(&buffer, direction == .right_to_left, &metrics);

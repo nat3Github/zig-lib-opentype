@@ -486,8 +486,7 @@ fn isGraphemeContinuation(infos: []const GlyphInfo, i: usize, prev_continuation:
     if (cp >= 0x1F3FB and cp <= 0x1F3FF) return true;
     if (isRegionalIndicator(cp)) return isRegionalIndicator(infos[i - 1].codepoint) and !prev_continuation;
     if (cp == 0x200D) return true;
-    if (infos[i - 1].codepoint == 0x200D and
-        unicode.GraphemeClusterBreak.of(@intCast(cp)) == .extended_pictographic) return true;
+    if (infos[i - 1].codepoint == 0x200D and unicode.isHbEmojiExtendedPictographic(@intCast(cp))) return true;
     // The Other_Grapheme_Extend characters that are not marks and that hb
     // chose to merge: halfwidth katakana sound marks, and the tag
     // characters that spell out sub-region flags. ZWNJ is left out on

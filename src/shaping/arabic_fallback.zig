@@ -9,9 +9,8 @@ const Tag = common.Tag;
 // Ported from vendor/harfbuzz/src/hb-ot-shaper-arabic-fallback.hh: for a
 // font whose GSUB has no init/medi/fina/isol, synthesize those lookups (and
 // three rlig ligature lookups) from the cmap's Arabic Presentation Forms and
-// run them through the regular GSUB applier. This is also what joins
-// Arabic in the morx-only macOS fonts (Geeza Pro, Baghdad, ...) until morx
-// is ported. hb's Windows-1256 hand-coded table is built on _WIN32 only, so
+// run them through the regular GSUB applier. A font that shapes through morx
+// never gets here: morx displaces the Arabic shaper, as in hb. hb's Windows-1256 hand-coded table is built on _WIN32 only, so
 // hb-shape elsewhere never uses it and neither do we.
 
 pub fn LigatureSet(comptime component_count: usize) type {

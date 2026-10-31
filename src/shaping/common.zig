@@ -72,6 +72,9 @@ pub const GlyphInfo = struct {
     /// hb's UPROPS_MASK_HIDDEN: a default ignorable (CGJ, Mongolian FVS, tag
     /// characters) GSUB matching must not step over.
     is_hidden: bool = false,
+    /// hb's UPROPS_MASK_Cf_AAT_DELETED: morx removed this glyph. It stays in
+    /// the buffer until `removeAatDeleted`, holding its slot for later subtables.
+    is_aat_deleted: bool = false,
     /// Hangul complex shaper: which jamo-position feature (ljmo/vjmo/tjmo,
     /// see `HangulJmo`) this glyph belongs to after `preprocessHangul`'s
     /// syllable decompose, 0 meaning none/not applicable.
@@ -343,6 +346,8 @@ pub const Buffer = struct {
     have_positions: bool = false,
     /// hb's HB_BUFFER_SCRATCH_FLAG_HAS_DEFAULT_IGNORABLES.
     has_default_ignorables: bool = false,
+    /// hb's HB_BUFFER_SCRATCH_FLAG_AAT_HAS_DELETED.
+    has_aat_deleted: bool = false,
     cluster_level: ClusterLevel = .monotone_graphemes,
     /// Operation budget consumed by cluster/flag-propagation work, mirroring
     /// hb's max_ops guard against O(n^2)-ish blowup on adversarial buffers.
@@ -654,6 +659,41 @@ pub const Buffer = struct {
         self.skipGlyph();
     }
 
+    /// Ported from hb_buffer_t::delete_glyphs_inplace with hb's
+    /// is_deleted_glyph filter. Works with or without positions.
+    pub fn removeAatDeleted(self: *Buffer) void {
+        if (!self.has_aat_deleted) return;
+        std.debug.assert(!self.have_output);
+        self.idx = 0;
+        const info = self.info.items;
+        var kept: usize = 0;
+        for (0..info.len) |i| {
+            if (info[i].is_aat_deleted) {
+                const cluster = info[i].cluster;
+                if (i + 1 < info.len and cluster == info[i + 1].cluster) continue;
+                if (kept != 0) {
+                    if (cluster < info[kept - 1].cluster) {
+                        const mask = info[i].mask;
+                        const old_cluster = info[kept - 1].cluster;
+                        var k = kept;
+                        while (k != 0 and info[k - 1].cluster == old_cluster) : (k -= 1) setCluster(&info[k - 1], cluster, mask);
+                    }
+                    continue;
+                }
+                if (i + 1 < info.len) self.mergeClusters(i, i + 2);
+                continue;
+            }
+            if (kept != i) {
+                info[kept] = info[i];
+                if (self.have_positions) self.pos.items[kept] = self.pos.items[i];
+            }
+            kept += 1;
+        }
+        self.info.shrinkRetainingCapacity(kept);
+        if (self.have_positions) self.pos.shrinkRetainingCapacity(kept);
+        self.has_aat_deleted = false;
+    }
+
     pub fn addMasks(self: *Buffer, mask: u32) void {
         for (self.info.items) |*glyph_info| glyph_info.mask |= mask;
     }
@@ -878,7 +918,7 @@ pub const Buffer = struct {
     }
 
     pub fn setGlyphFlags(self: *Buffer, mask: u32, start: usize, end_opt: ?usize, interior: bool, from_out_buffer: bool) void {
-        if (end_opt) |raw_end| if (raw_end - start > 255) return;
+        if (end_opt) |raw_end| if (raw_end -% start > 255) return;
         const end = @min(end_opt orelse self.info.items.len, self.info.items.len);
         if (interior and !from_out_buffer and end - start < 2) return;
         self.setGlyphFlagsImpl(mask, start, end, interior, from_out_buffer);
@@ -915,10 +955,16 @@ pub const Buffer = struct {
             // The splice below reads the output while writing `info`, so the
             // two must not be the same array.
             try self.unsplitToSplit();
-            // Splice the un-committed tail of out_info back in right before
-            // the current input window; idx keeps its numeric value since
-            // that's exactly where the spliced-in glyphs now start.
-            try self.info.insertSlice(self.allocator, self.idx, self.out_info.items[out_len - count ..]);
+            // The rewound glyphs take over the consumed slots before idx, so
+            // repeated rewinds leave `info` the same size (hb's shift_forward
+            // only when too few slots are free).
+            if (self.idx >= count) {
+                self.idx -= count;
+                @memcpy(self.info.items[self.idx..][0..count], self.out_info.items[target..]);
+            } else {
+                try self.info.replaceRange(self.allocator, 0, self.idx, self.out_info.items[target..]);
+                self.idx = 0;
+            }
             self.out_info.shrinkRetainingCapacity(out_len - count);
             self.out_len = out_len - count;
         }

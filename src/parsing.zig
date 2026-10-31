@@ -809,6 +809,581 @@ pub const Table = struct {
         }
     };
 
+    /// AAT `morx`, ported from hb-aat-layout-morx-table.hh and
+    /// hb-aat-layout-common.hh. `sanitize` runs once per plan like hb's table
+    /// load; the readers stay bounds-checked regardless.
+    pub const morx = struct {
+        pub const deleted_glyph: u32 = 0xFFFF;
+        pub const class_end_of_text: u32 = 0;
+        pub const class_out_of_bounds: u32 = 1;
+        pub const class_deleted_glyph: u32 = 2;
+        pub const state_start_of_text: u32 = 0;
+        pub const subtable_rearrangement: u8 = 0;
+        pub const subtable_contextual: u8 = 1;
+        pub const subtable_ligature: u8 = 2;
+        pub const subtable_noncontextual: u8 = 4;
+        pub const subtable_insertion: u8 = 5;
+
+        const chain_header_len = 16;
+        const feature_len = 12;
+        const subtable_header_len = 12;
+        const state_header_len = 16;
+        const bin_search_header_len = 10;
+        const sanitize_max_ops_factor = 64;
+        const sanitize_max_ops_min = 16384;
+        const sanitize_max_ops_max = 0x3FFFFFFF;
+
+        pub fn be16(table: []const u8, offset: u64) ?u16 {
+            if (offset > table.len or table.len - offset < 2) return null;
+            return std.mem.readInt(u16, table[@intCast(offset)..][0..2], .big);
+        }
+
+        pub fn be32(table: []const u8, offset: u64) ?u32 {
+            if (offset > table.len or table.len - offset < 4) return null;
+            return std.mem.readInt(u32, table[@intCast(offset)..][0..4], .big);
+        }
+
+        /// hb's `Lookup<HBUINT16>`: every morx lookup value is two bytes.
+        pub const Lookup = struct {
+            table: []const u8,
+            offset: u64,
+
+            const BinSearch = struct { units: u64, unit_size: u32, length: u32 };
+
+            /// hb's `VarSizedBinSearchArrayOf`, minus its terminator record.
+            fn binSearch(self: Lookup, termination_words: u32) ?BinSearch {
+                const header = self.offset + 2;
+                const unit_size = be16(self.table, header) orelse return null;
+                const unit_count = be16(self.table, header + 2) orelse return null;
+                const units = header + bin_search_header_len;
+                var length: u32 = unit_count;
+                if (unit_count != 0) {
+                    const last = units + @as(u64, unit_count - 1) * unit_size;
+                    var terminated = true;
+                    for (0..termination_words) |word| {
+                        if ((be16(self.table, last + 2 * word) orelse return null) != 0xFFFF) terminated = false;
+                    }
+                    if (terminated) length -= 1;
+                }
+                return .{ .units = units, .unit_size = unit_size, .length = length };
+            }
+
+            /// hb_bsearch_impl over [last, first] segments, or lone glyphs
+            /// when `singles`, so a misordered font probes the same units.
+            fn search(self: Lookup, glyph: u32, singles: bool) ?u64 {
+                const array = self.binSearch(if (singles) 1 else 2) orelse return null;
+                var low: i64 = 0;
+                var high: i64 = @as(i64, array.length) - 1;
+                while (low <= high) {
+                    const middle: i64 = @divTrunc(low + high, 2);
+                    const unit = array.units + @as(u64, @intCast(middle)) * array.unit_size;
+                    const last = be16(self.table, unit) orelse return null;
+                    const first = if (singles) last else be16(self.table, unit + 2) orelse return null;
+                    if (glyph < first) {
+                        high = middle - 1;
+                    } else if (glyph > last) {
+                        low = middle + 1;
+                    } else {
+                        return unit;
+                    }
+                }
+                return null;
+            }
+
+            /// hb's `get_value`; format 10 has none, as there.
+            pub fn value(self: Lookup, glyph: u32, num_glyphs: u32) ?u16 {
+                const format = be16(self.table, self.offset) orelse return null;
+                switch (format) {
+                    0 => {
+                        if (glyph >= num_glyphs) return null;
+                        return be16(self.table, self.offset + 2 + @as(u64, glyph) * 2);
+                    },
+                    2 => return be16(self.table, (self.search(glyph, false) orelse return null) + 4),
+                    4 => {
+                        const unit = self.search(glyph, false) orelse return null;
+                        const last = be16(self.table, unit) orelse return null;
+                        const first = be16(self.table, unit + 2) orelse return null;
+                        if (glyph < first or glyph > last) return null;
+                        const values = be16(self.table, unit + 4) orelse return null;
+                        return be16(self.table, self.offset + values + @as(u64, glyph - first) * 2);
+                    },
+                    6 => return be16(self.table, (self.search(glyph, true) orelse return null) + 2),
+                    8 => {
+                        const first = be16(self.table, self.offset + 2) orelse return null;
+                        const count = be16(self.table, self.offset + 4) orelse return null;
+                        if (glyph < first or glyph - first >= count) return null;
+                        return be16(self.table, self.offset + 6 + @as(u64, glyph - first) * 2);
+                    },
+                    else => return null,
+                }
+            }
+
+            /// hb_bit_page_t tests its low bits only, so an oversized value
+            /// aliases into the page there too.
+            fn accepted(filter: ?*const ClassFilter, class: u32) bool {
+                const set = filter orelse return true;
+                return set[(class & 511) / 64] >> @intCast(class & 63) & 1 != 0;
+            }
+
+            /// hb's `collect_glyphs`, or `collect_glyphs_filtered` when
+            /// `filter` is set. `sink` needs `add` and `addRange`.
+            pub fn collect(self: Lookup, num_glyphs: u32, filter: ?*const ClassFilter, sink: anytype) void {
+                const format = be16(self.table, self.offset) orelse return;
+                switch (format) {
+                    0 => {
+                        if (num_glyphs == 0) return;
+                        if (filter == null) return sink.addRange(0, num_glyphs - 1);
+                        for (0..num_glyphs) |glyph| {
+                            const class = be16(self.table, self.offset + 2 + @as(u64, glyph) * 2) orelse return;
+                            if (accepted(filter, class)) sink.add(@intCast(glyph));
+                        }
+                    },
+                    2, 4 => {
+                        const array = self.binSearch(2) orelse return;
+                        for (0..array.length) |index| {
+                            const unit = array.units + @as(u64, index) * array.unit_size;
+                            const last = be16(self.table, unit) orelse return;
+                            const first = be16(self.table, unit + 2) orelse return;
+                            if (first == deleted_glyph or first > last) continue;
+                            if (filter == null) {
+                                sink.addRange(first, last);
+                            } else if (format == 2) {
+                                if (accepted(filter, be16(self.table, unit + 4) orelse return)) sink.addRange(first, last);
+                            } else {
+                                const values = be16(self.table, unit + 4) orelse return;
+                                for (first..@as(u32, last) + 1) |glyph| {
+                                    const class = be16(self.table, self.offset + values + @as(u64, glyph - first) * 2) orelse return;
+                                    if (accepted(filter, class)) sink.add(@intCast(glyph));
+                                }
+                            }
+                        }
+                    },
+                    6 => {
+                        const array = self.binSearch(1) orelse return;
+                        for (0..array.length) |index| {
+                            const unit = array.units + @as(u64, index) * array.unit_size;
+                            const glyph = be16(self.table, unit) orelse return;
+                            if (glyph == deleted_glyph) continue;
+                            if (accepted(filter, be16(self.table, unit + 2) orelse return)) sink.add(glyph);
+                        }
+                    },
+                    8 => {
+                        const first = be16(self.table, self.offset + 2) orelse return;
+                        const count = be16(self.table, self.offset + 4) orelse return;
+                        if (count == 0 or first == deleted_glyph) return;
+                        if (filter == null) return sink.addRange(first, @as(u32, first) + count - 1);
+                        for (0..count) |index| {
+                            const class = be16(self.table, self.offset + 6 + @as(u64, index) * 2) orelse return;
+                            if (accepted(filter, class)) sink.add(@intCast(first + index));
+                        }
+                    },
+                    10 => {
+                        const value_size = be16(self.table, self.offset + 2) orelse return;
+                        const first = be16(self.table, self.offset + 4) orelse return;
+                        const count = be16(self.table, self.offset + 6) orelse return;
+                        if (count == 0 or first == deleted_glyph) return;
+                        if (filter == null) return sink.addRange(first, @as(u32, first) + count - 1);
+                        for (0..count) |index| {
+                            var class: u32 = 0;
+                            for (0..value_size) |byte| {
+                                const at = self.offset + 8 + @as(u64, index) * value_size + byte;
+                                if (at >= self.table.len) return;
+                                class = class << 8 | self.table[@intCast(at)];
+                            }
+                            if (accepted(filter, class)) sink.add(@intCast(first + index));
+                        }
+                    },
+                    else => {},
+                }
+            }
+        };
+
+        /// hb_bit_page_t: which classes leave the start state.
+        pub const ClassFilter = [8]u64;
+
+        pub const Entry = struct {
+            new_state: u32 = 0,
+            flags: u16 = 0,
+            first_index: u16 = 0xFFFF,
+            second_index: u16 = 0xFFFF,
+        };
+
+        pub const StateTable = struct {
+            table: []const u8,
+            /// Start of the subtable body: every offset counts from here.
+            base: u64,
+            class_count: u32,
+            class_table: Lookup,
+            states: u64,
+            entries: u64,
+            kind: u8,
+            entry_size: u8,
+
+            pub fn init(table: []const u8, base: u64, kind: u8) ?StateTable {
+                const class_offset = be32(table, base + 4) orelse return null;
+                return .{
+                    .table = table,
+                    .base = base,
+                    .class_count = be32(table, base) orelse return null,
+                    .class_table = .{ .table = table, .offset = base + class_offset },
+                    .states = base + (be32(table, base + 8) orelse return null),
+                    .entries = base + (be32(table, base + 12) orelse return null),
+                    .kind = kind,
+                    .entry_size = switch (kind) {
+                        subtable_rearrangement => 4,
+                        subtable_ligature => 6,
+                        else => 8,
+                    },
+                };
+            }
+
+            pub fn classOf(self: StateTable, glyph: u32, num_glyphs: u32) u32 {
+                if (glyph == deleted_glyph) return class_deleted_glyph;
+                return self.class_table.value(glyph, num_glyphs) orelse class_out_of_bounds;
+            }
+
+            pub fn entry(self: StateTable, state: u32, class: u32) Entry {
+                const column = if (class >= self.class_count) class_out_of_bounds else class;
+                const index = be16(self.table, self.states + (@as(u64, state) * self.class_count + column) * 2) orelse return .{};
+                const at = self.entries + @as(u64, index) * self.entry_size;
+                return .{
+                    .new_state = be16(self.table, at) orelse return .{},
+                    .flags = be16(self.table, at + 2) orelse return .{},
+                    .first_index = if (self.entry_size >= 6) be16(self.table, at + 4) orelse return .{} else 0xFFFF,
+                    .second_index = if (self.entry_size >= 8) be16(self.table, at + 6) orelse return .{} else 0xFFFF,
+                };
+            }
+
+            /// hb's `collect_initial_glyphs`.
+            pub fn collectInitialGlyphs(self: StateTable, num_glyphs: u32, sink: anytype) void {
+                if (self.class_count > 512) return self.class_table.collect(num_glyphs, null, sink);
+                var filter: ClassFilter = @splat(0);
+                for (0..self.class_count) |class| {
+                    const candidate = self.entry(state_start_of_text, @intCast(class));
+                    if (candidate.new_state == state_start_of_text and !isActionInitiable(candidate) and !self.isActionable(candidate)) continue;
+                    filter[class / 64] |= @as(u64, 1) << @intCast(class % 64);
+                }
+                if (filter[class_deleted_glyph / 64] >> class_deleted_glyph & 1 != 0) sink.add(deleted_glyph);
+                self.class_table.collect(num_glyphs, &filter, sink);
+            }
+
+            fn isActionInitiable(candidate: Entry) bool {
+                return candidate.flags & 0x8000 != 0;
+            }
+
+            /// Each subtable's `is_actionable`.
+            pub fn isActionable(self: StateTable, candidate: Entry) bool {
+                const has_index = candidate.first_index != 0xFFFF or candidate.second_index != 0xFFFF;
+                return switch (self.kind) {
+                    subtable_rearrangement => candidate.flags & 0x000F != 0,
+                    subtable_ligature => candidate.flags & 0x2000 != 0,
+                    subtable_insertion => candidate.flags & 0x03FF != 0 and has_index,
+                    else => has_index,
+                };
+            }
+        };
+
+        pub const Chain = struct {
+            default_flags: u32,
+            length: u32,
+            feature_count: u32,
+            subtable_count: u32,
+            offset: u64,
+
+            pub fn firstSubtable(self: Chain) u64 {
+                return self.offset + chain_header_len + @as(u64, self.feature_count) * feature_len;
+            }
+
+            pub fn feature(self: Chain, table: []const u8, index: u32) ?Feature {
+                const at = self.offset + chain_header_len + @as(u64, index) * feature_len;
+                return .{
+                    .type = be16(table, at) orelse return null,
+                    .setting = be16(table, at + 2) orelse return null,
+                    .enable_flags = be32(table, at + 4) orelse return null,
+                    .disable_flags = be32(table, at + 8) orelse return null,
+                };
+            }
+        };
+
+        pub const Feature = struct { type: u16, setting: u16, enable_flags: u32, disable_flags: u32 };
+
+        pub const Subtable = struct {
+            length: u32,
+            kind: u8,
+            coverage: u8,
+            flags: u32,
+            body: u64,
+        };
+
+        pub fn chainCount(table: []const u8) u32 {
+            return be32(table, 4) orelse 0;
+        }
+
+        pub const first_chain: u64 = 8;
+
+        pub fn chainAt(table: []const u8, offset: u64) ?Chain {
+            return .{
+                .default_flags = be32(table, offset) orelse return null,
+                .length = be32(table, offset + 4) orelse return null,
+                .feature_count = be32(table, offset + 8) orelse return null,
+                .subtable_count = be32(table, offset + 12) orelse return null,
+                .offset = offset,
+            };
+        }
+
+        pub fn subtableAt(table: []const u8, offset: u64) ?Subtable {
+            const coverage = be32(table, offset + 4) orelse return null;
+            return .{
+                .length = be32(table, offset) orelse return null,
+                .kind = @truncate(coverage),
+                .coverage = @intCast(coverage >> 24),
+                .flags = be32(table, offset + 8) orelse return null,
+                .body = offset + subtable_header_len,
+            };
+        }
+
+        /// hb_sanitize_context_t: `array` and `range` spend the budget, `fits`
+        /// is check_struct and doesn't.
+        const Sanitizer = struct {
+            table: []const u8,
+            max_ops: i64,
+            num_glyphs: u32,
+
+            fn init(table: []const u8, num_glyphs: u32) Sanitizer {
+                const ops = std.math.clamp(@as(u64, table.len) * sanitize_max_ops_factor, sanitize_max_ops_min, sanitize_max_ops_max);
+                return .{ .table = table, .max_ops = @intCast(ops), .num_glyphs = num_glyphs };
+            }
+
+            fn fits(self: Sanitizer, offset: u64, len: u64) bool {
+                return offset <= self.table.len and self.table.len - offset >= len;
+            }
+
+            fn range(self: *Sanitizer, offset: u64, len: u64) bool {
+                if (!self.fits(offset, len)) return false;
+                self.max_ops -= @intCast(len);
+                return self.max_ops > 0;
+            }
+
+            fn array(self: *Sanitizer, offset: u64, count: u64, size: u64) bool {
+                const total = count * size;
+                if (total > std.math.maxInt(u32)) return false;
+                return self.range(offset, total);
+            }
+
+            fn spend(self: *Sanitizer, ops: u64) bool {
+                self.max_ops -= @intCast(ops);
+                return self.max_ops > 0;
+            }
+
+            fn binSearchShallow(self: *Sanitizer, target: Lookup, unit_min: u32) bool {
+                const header = target.offset + 2;
+                if (!self.fits(header, bin_search_header_len)) return false;
+                const unit_size = be16(self.table, header).?;
+                const unit_count = be16(self.table, header + 2).?;
+                return unit_size >= unit_min and self.array(header + bin_search_header_len, unit_count, unit_size);
+            }
+
+            fn lookup(self: *Sanitizer, offset: u64) bool {
+                if (!self.fits(offset, 2)) return false;
+                const target: Lookup = .{ .table = self.table, .offset = offset };
+                switch (be16(self.table, offset).?) {
+                    0 => return self.array(offset + 2, self.num_glyphs, 2),
+                    2 => return self.binSearchShallow(target, 6),
+                    4 => {
+                        if (!self.binSearchShallow(target, 6)) return false;
+                        const units = target.binSearch(2) orelse return false;
+                        for (0..units.length) |index| {
+                            const unit = units.units + @as(u64, index) * units.unit_size;
+                            if (!self.fits(unit, 6)) return false;
+                            const last = be16(self.table, unit).?;
+                            const first = be16(self.table, unit + 2).?;
+                            if (first > last) return false;
+                            const values = be16(self.table, unit + 4).?;
+                            if (!self.array(offset + values, @as(u64, last - first) + 1, 2)) return false;
+                        }
+                        return true;
+                    },
+                    6 => return self.binSearchShallow(target, 4),
+                    8 => {
+                        if (!self.fits(offset, 6)) return false;
+                        return self.array(offset + 6, be16(self.table, offset + 4).?, 2);
+                    },
+                    10 => {
+                        if (!self.fits(offset, 8)) return false;
+                        const value_size = be16(self.table, offset + 2).?;
+                        const count = be16(self.table, offset + 6).?;
+                        return value_size <= 4 and self.array(offset + 8, @as(u64, count) * value_size, 1);
+                    },
+                    else => return true,
+                }
+            }
+
+            /// hb's StateTable::sanitize; morx addresses states by index, so
+            /// its negative-state half (mort/kern only) has nothing to do.
+            /// Returns the number of reachable entries.
+            fn stateTable(self: *Sanitizer, base: u64, kind: u8) ?u32 {
+                if (!self.fits(base, state_header_len)) return null;
+                const machine = StateTable.init(self.table, base, kind) orelse return null;
+                const entry_size = machine.entry_size;
+                if (machine.class_count < 4 or !self.lookup(machine.class_table.offset)) return null;
+                const row_stride = @as(u64, machine.class_count) * 2;
+                if (row_stride > std.math.maxInt(u32)) return null;
+
+                var max_state: u64 = 0;
+                var state_pos: u64 = 0;
+                var num_entries: u64 = 0;
+                var entry: u64 = 0;
+                while (state_pos <= max_state) {
+                    if (!self.array(machine.states, max_state + 1, row_stride)) return null;
+                    if (!self.spend(max_state - state_pos + 1)) return null;
+                    const stop = (max_state + 1) * machine.class_count;
+                    if (stop > std.math.maxInt(u32)) return null;
+                    var cell = state_pos * machine.class_count;
+                    while (cell < stop) : (cell += 1) {
+                        num_entries = @max(num_entries, @as(u64, be16(self.table, machine.states + cell * 2).?) + 1);
+                    }
+                    state_pos = max_state + 1;
+
+                    if (!self.array(machine.entries, num_entries, entry_size)) return null;
+                    if (!self.spend(num_entries - entry)) return null;
+                    while (entry < num_entries) : (entry += 1) {
+                        max_state = @max(max_state, be16(self.table, machine.entries + entry * entry_size).?);
+                    }
+                }
+                return @intCast(num_entries);
+            }
+
+            fn contextual(self: *Sanitizer, body: u64) bool {
+                const num_entries = self.stateTable(body, subtable_contextual) orelse return false;
+                if (!self.fits(body + state_header_len, 4)) return false;
+                const machine = StateTable.init(self.table, body, subtable_contextual) orelse return false;
+                var num_lookups: u64 = 0;
+                for (0..num_entries) |index| {
+                    const at = machine.entries + @as(u64, index) * machine.entry_size;
+                    const mark = be16(self.table, at + 4).?;
+                    const current = be16(self.table, at + 6).?;
+                    if (mark != 0xFFFF) num_lookups = @max(num_lookups, @as(u64, mark) + 1);
+                    if (current != 0xFFFF) num_lookups = @max(num_lookups, @as(u64, current) + 1);
+                }
+                const list = body + be32(self.table, body + state_header_len).?;
+                if (!self.array(list, num_lookups, 4)) return false;
+                for (0..num_lookups) |index| {
+                    if (!self.lookup(list + be32(self.table, list + @as(u64, index) * 4).?)) return false;
+                }
+                return true;
+            }
+
+            fn subtable(self: *Sanitizer, offset: u64) bool {
+                if (!self.fits(offset, 4)) return false;
+                const length = be32(self.table, offset).?;
+                if (length < subtable_header_len or !self.range(offset, length)) return false;
+                const header = subtableAt(self.table, offset) orelse return false;
+                switch (header.kind) {
+                    subtable_rearrangement => return self.stateTable(header.body, subtable_rearrangement) != null,
+                    subtable_contextual => return self.contextual(header.body),
+                    subtable_ligature => {
+                        if (!self.fits(header.body, state_header_len + 12)) return false;
+                        if (self.stateTable(header.body, subtable_ligature) == null) return false;
+                        return be32(self.table, header.body + state_header_len).? != 0 and
+                            be32(self.table, header.body + state_header_len + 4).? != 0 and
+                            be32(self.table, header.body + state_header_len + 8).? != 0;
+                    },
+                    subtable_noncontextual => return self.lookup(header.body),
+                    subtable_insertion => {
+                        if (!self.fits(header.body, state_header_len + 4)) return false;
+                        if (self.stateTable(header.body, subtable_insertion) == null) return false;
+                        return be32(self.table, header.body + state_header_len).? != 0;
+                    },
+                    else => return true,
+                }
+            }
+
+            fn chain(self: *Sanitizer, offset: u64, version: u16) bool {
+                if (!self.fits(offset, 4 + 4)) return false;
+                const length = be32(self.table, offset + 4).?;
+                if (length < chain_header_len or !self.range(offset, length)) return false;
+                const header = chainAt(self.table, offset) orelse return false;
+                if (!self.array(offset + chain_header_len, header.feature_count, feature_len)) return false;
+
+                var at = header.firstSubtable();
+                for (0..header.subtable_count) |_| {
+                    if (!self.subtable(at)) return false;
+                    at += be32(self.table, at).?;
+                }
+                if (version < 3) return true;
+
+                // SubtableGlyphCoverage. One font (SFNSDisplay) holds 0xFFFFFFFF here.
+                if (!self.array(at, header.subtable_count, 4)) return false;
+                const bytes = (@as(u64, self.num_glyphs) + 7) / 8;
+                for (0..header.subtable_count) |index| {
+                    const coverage = be32(self.table, at + @as(u64, index) * 4).?;
+                    if (coverage == 0 or coverage == 0xFFFFFFFF) continue;
+                    if (!self.array(at + coverage, bytes, 1)) return false;
+                }
+                return true;
+            }
+        };
+
+        /// hb's mortmorx::sanitize. A false here makes the table absent, which
+        /// is what picks GSUB instead of morx.
+        pub fn sanitize(table: []const u8, num_glyphs: u32) bool {
+            var sanitizer = Sanitizer.init(table, num_glyphs);
+            if (!sanitizer.fits(0, first_chain)) return false;
+            const version = be16(table, 0).?;
+            if (version == 0) return false;
+            var at: u64 = first_chain;
+            for (0..chainCount(table)) |_| {
+                if (!sanitizer.chain(at, version)) return false;
+                at += be32(table, at + 4).?;
+            }
+            return true;
+        }
+    };
+
+    /// AAT `feat`, from hb-aat-layout-feat-table.hh.
+    pub const feat = struct {
+        pub const FeatureName = struct { setting_count: u16, is_exclusive: bool };
+
+        const header_len = 12;
+        const record_len = 12;
+
+        pub fn sanitize(table: []const u8) bool {
+            var sanitizer = morx.Sanitizer.init(table, 0);
+            if (!sanitizer.fits(0, header_len) or morx.be16(table, 0).? != 1) return false;
+            const count = morx.be16(table, 4).?;
+            if (!sanitizer.array(header_len, count, record_len)) return false;
+            for (0..count) |index| {
+                const at = header_len + @as(u64, index) * record_len;
+                const settings = morx.be16(table, at + 2).?;
+                if (!sanitizer.array(morx.be32(table, at + 4).?, settings, 4)) return false;
+            }
+            return true;
+        }
+
+        /// hb's get_feature, which answers a miss with an all-zero record.
+        pub fn find(table: []const u8, feature_type: u16) FeatureName {
+            const count = morx.be16(table, 4) orelse 0;
+            var low: i32 = 0;
+            var high: i32 = @as(i32, count) - 1;
+            while (low <= high) {
+                const middle = @divTrunc(low + high, 2);
+                const at = header_len + @as(u64, @intCast(middle)) * record_len;
+                const candidate = morx.be16(table, at) orelse return .{ .setting_count = 0, .is_exclusive = false };
+                if (feature_type < candidate) {
+                    high = middle - 1;
+                } else if (feature_type > candidate) {
+                    low = middle + 1;
+                } else {
+                    return .{
+                        .setting_count = morx.be16(table, at + 2) orelse 0,
+                        .is_exclusive = (morx.be16(table, at + 8) orelse 0) & 0x8000 != 0,
+                    };
+                }
+            }
+            return .{ .setting_count = 0, .is_exclusive = false };
+        }
+    };
+
     pub const maxp = struct {
         num_glyphs: u16,
         /// 0 for a version-0.5 (CFF-flavored) `maxp`, which has no
