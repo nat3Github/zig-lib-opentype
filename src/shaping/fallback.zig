@@ -7,7 +7,8 @@ const std = @import("std");
 const parsing = @import("../parsing.zig");
 const unicode = @import("../unicode.zig");
 const common = @import("common.zig");
-const HorizontalMetrics = @import("apply.zig").HorizontalMetrics;
+const apply_mod = @import("apply.zig");
+const HorizontalMetrics = apply_mod.HorizontalMetrics;
 const Buffer = common.Buffer;
 const Direction = common.Direction;
 const GlyphInfo = common.GlyphInfo;
@@ -103,8 +104,11 @@ const Context = struct {
     allocator: std.mem.Allocator,
     font: parsing.Font,
     metrics: *const HorizontalMetrics,
+    gdef: apply_mod.Gdef,
     normalized_coords: []const f32,
     direction: Direction,
+    /// hb reads plan->props.direction for ligature components, the buffer's elsewhere.
+    target_direction: Direction,
     adjust_offsets_when_zeroing: bool,
     y_gap: i32,
 
@@ -163,13 +167,14 @@ const Context = struct {
         const bounds = glyf_table.boundsVaried(self.allocator, glyf, loca, loc_format, self.metrics.hmtx, self.metrics.number_of_h_metrics, gvar_header, gvar_data, glyph_id, self.normalized_coords) catch |err| return outOfMemoryOrNull(err);
         // hb's contour_bounds_t.
         if (bounds.x_min >= bounds.x_max or bounds.y_min >= bounds.y_max) return .{ .x_bearing = 0, .y_bearing = 0, .width = 0, .height = 0 };
-        const x_bearing = @round(bounds.x_min);
-        const y_bearing = @round(bounds.y_max);
+        // hb's roundf is floor(x + 0.5): -69.5 goes to -69.
+        const x_bearing = @floor(bounds.x_min + 0.5);
+        const y_bearing = @floor(bounds.y_max + 0.5);
         return .{
             .x_bearing = clampedExtent(x_bearing),
             .y_bearing = clampedExtent(y_bearing),
-            .width = clampedExtent(@round(bounds.x_max - x_bearing)),
-            .height = clampedExtent(@round(bounds.y_min - y_bearing)),
+            .width = clampedExtent(@floor(bounds.x_max - x_bearing + 0.5)),
+            .height = clampedExtent(@floor(bounds.y_min - y_bearing + 0.5)),
         };
     }
 };
@@ -278,7 +283,7 @@ fn positionAroundBase(context: Context, buffer: *Buffer, base: usize, end: usize
     base_extents.width = context.metrics.advance(infos[base].codepoint);
 
     const lig_id = infos[base].lig_id;
-    const num_lig_components: i32 = infos[base].lig_num_comps;
+    const num_lig_components: i32 = apply_mod.ligNumComps(context.gdef, &infos[base]);
     const forward = isForward(context.direction);
     var x_offset: i32 = 0;
     var y_offset: i32 = 0;
@@ -306,7 +311,7 @@ fn positionAroundBase(context: Context, buffer: *Buffer, base: usize, end: usize
                 last_lig_component = this_component;
                 last_class = 255;
                 component_extents = base_extents;
-                const steps = if (context.direction == .right_to_left) num_lig_components - 1 - this_component else this_component;
+                const steps = if (context.target_direction == .right_to_left) num_lig_components - 1 - this_component else this_component;
                 component_extents.x_bearing += @divTrunc(steps * component_extents.width, num_lig_components);
                 component_extents.width = @divTrunc(component_extents.width, num_lig_components);
             }
@@ -347,9 +352,11 @@ pub fn positionMarks(
     allocator: std.mem.Allocator,
     font: parsing.Font,
     metrics: *const HorizontalMetrics,
+    gdef: apply_mod.Gdef,
     normalized_coords: []const f32,
     buffer: *Buffer,
     direction: Direction,
+    target_direction: Direction,
     adjust_offsets_when_zeroing: bool,
 ) error{OutOfMemory}!void {
     const head_data = font.tableData("head".*) orelse return;
@@ -358,8 +365,10 @@ pub fn positionMarks(
         .allocator = allocator,
         .font = font,
         .metrics = metrics,
+        .gdef = gdef,
         .normalized_coords = normalized_coords,
         .direction = direction,
+        .target_direction = target_direction,
         .adjust_offsets_when_zeroing = adjust_offsets_when_zeroing,
         .y_gap = @divTrunc(units_per_em, 16),
     };

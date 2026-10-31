@@ -412,8 +412,7 @@ fn setupTopographicalMasksUse(buffer: *Buffer, map: Map) void {
     var start: usize = 0;
     while (start < info.len) {
         const syl = info[start].indic_syllable;
-        var end = start + 1;
-        while (end < info.len and info[end].indic_syllable == syl) end += 1;
+        const end = common.nextSyllable(info, start);
 
         switch (syl & 0x0F) {
             use_hieroglyph_cluster, use_non_cluster => last_form = joining_form_none,
@@ -457,9 +456,7 @@ pub fn setupMasksUse(buffer: *Buffer, map: Map, is_arabic_joining: bool) !void {
 
     var start: usize = 0;
     while (start < buffer.info.items.len) {
-        const syl = buffer.info.items[start].indic_syllable;
-        var end = start + 1;
-        while (end < buffer.info.items.len and buffer.info.items[end].indic_syllable == syl) end += 1;
+        const end = common.nextSyllable(buffer.info.items, start);
         buffer.unsafeToBreak(start, end);
 
         if (rphf_mask != 0) {
@@ -518,7 +515,5 @@ pub fn reorderUse(buffer: *Buffer, cmap: ?Cmap) !void {
 }
 
 fn syllableEnd(info: []const GlyphInfo, start: usize) usize {
-    var end = start + 1;
-    while (end < info.len and info[end].indic_syllable == info[start].indic_syllable) end += 1;
-    return end;
+    return common.nextSyllable(info, start);
 }

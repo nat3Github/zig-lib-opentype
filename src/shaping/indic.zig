@@ -436,9 +436,9 @@ pub fn indicSortByPosition(info: []GlyphInfo, lo: usize, hi: usize) void {
 fn indicRephTargetPosition(info: []const GlyphInfo, reph_pos: IndicRephPosition, start: usize, base: usize, end: usize) usize {
     if (reph_pos != .after_post) {
         var p = start + 1;
-        while (p < base and info[p].indic_category != ic_h) p += 1;
-        if (p < base and info[p].indic_category == ic_h) {
-            if (p + 1 < base and isIndicJoiner(info[p + 1].indic_category)) p += 1;
+        while (p < base and liveCategory(info[p]) != ic_h) p += 1;
+        if (p < base and liveCategory(info[p]) == ic_h) {
+            if (p + 1 < base and isIndicJoiner(liveCategory(info[p + 1]))) p += 1;
             return p;
         }
 
@@ -457,16 +457,16 @@ fn indicRephTargetPosition(info: []const GlyphInfo, reph_pos: IndicRephPosition,
 
     {
         var p = start + 1;
-        while (p < base and info[p].indic_category != ic_h) p += 1;
-        if (p < base and info[p].indic_category == ic_h) {
-            if (p + 1 < base and isIndicJoiner(info[p + 1].indic_category)) p += 1;
+        while (p < base and liveCategory(info[p]) != ic_h) p += 1;
+        if (p < base and liveCategory(info[p]) == ic_h) {
+            if (p + 1 < base and isIndicJoiner(liveCategory(info[p + 1]))) p += 1;
             return p;
         }
     }
 
     var p = end - 1;
     while (p > start and info[p].indic_position == ip_smvd) p -= 1;
-    if (info[p].indic_category == ic_h) {
+    if (liveCategory(info[p]) == ic_h) {
         var i = base + 1;
         while (i < p) : (i += 1) {
             if (info[i].indic_category == ic_m or info[i].indic_category == ic_mpst) p -= 1;
@@ -496,6 +496,12 @@ const IndicPlan = struct {
         return apply_mod.featureWouldSubstitute(self.font, self.map, tag, glyphs) catch false;
     }
 };
+
+/// hb's is_one_of: "If it ligated, all bets are off."
+fn liveCategory(glyph_info: GlyphInfo) u8 {
+    return if (glyph_info.is_ligated) no_indic_category else glyph_info.indic_category;
+}
+const no_indic_category = std.math.maxInt(u8);
 
 fn ligatedAndDidntMultiply(glyph_info: GlyphInfo) bool {
     return glyph_info.is_ligated and !glyph_info.is_multiplied;
@@ -784,7 +790,7 @@ fn finalReorderingSyllable(plan: IndicPlan, buffer: *Buffer, start: usize, end: 
                         // A 'pref' candidate the font didn't form: the base
                         // is around here instead.
                         base = i;
-                        while (base < end and info[base].indic_category == ic_h) base += 1;
+                        while (base < end and liveCategory(info[base]) == ic_h) base += 1;
                         if (base < end) info[base].indic_position = ip_base_c;
                         try_pref = false;
                     }
@@ -796,11 +802,11 @@ fn finalReorderingSyllable(plan: IndicPlan, buffer: *Buffer, start: usize, end: 
         if (config.is_malayalam) {
             var i = base + 1;
             while (i < end) : (i += 1) {
-                while (i < end and isIndicJoiner(info[i].indic_category)) i += 1;
-                if (i == end or info[i].indic_category != ic_h) break;
+                while (i < end and isIndicJoiner(liveCategory(info[i]))) i += 1;
+                if (i == end or liveCategory(info[i]) != ic_h) break;
                 i += 1;
-                while (i < end and isIndicJoiner(info[i].indic_category)) i += 1;
-                if (i < end and isIndicConsonant(info[i].indic_category) and info[i].indic_position == ip_below_c) {
+                while (i < end and isIndicJoiner(liveCategory(info[i]))) i += 1;
+                if (i < end and isIndicConsonant(liveCategory(info[i])) and info[i].indic_position == ip_below_c) {
                     base = i;
                     info[base].indic_position = ip_base_c;
                 }
@@ -809,9 +815,9 @@ fn finalReorderingSyllable(plan: IndicPlan, buffer: *Buffer, start: usize, end: 
         if (start < base and info[base].indic_position > ip_base_c) base -= 1;
         break;
     }
-    if (base == end and start < base and info[base - 1].indic_category == ic_zwj) base -= 1;
+    if (base == end and start < base and liveCategory(info[base - 1]) == ic_zwj) base -= 1;
     if (base < end) {
-        while (start < base and (info[base].indic_category == ic_n or info[base].indic_category == ic_h)) base -= 1;
+        while (start < base and (liveCategory(info[base]) == ic_n or liveCategory(info[base]) == ic_h)) base -= 1;
     }
 
     if (start + 1 < end and start < base) {
@@ -823,10 +829,10 @@ fn finalReorderingSyllable(plan: IndicPlan, buffer: *Buffer, start: usize, end: 
         // matra belongs after it.
         if (!config.is_malayalam and !config.is_tamil) {
             while (true) {
-                while (new_pos > start and !(info[new_pos].indic_category == ic_m or
-                    info[new_pos].indic_category == ic_mpst or info[new_pos].indic_category == ic_h)) new_pos -= 1;
+                while (new_pos > start and !(liveCategory(info[new_pos]) == ic_m or
+                    liveCategory(info[new_pos]) == ic_mpst or liveCategory(info[new_pos]) == ic_h)) new_pos -= 1;
 
-                if (info[new_pos].indic_category == ic_h and info[new_pos].indic_position != ip_pre_m) {
+                if (liveCategory(info[new_pos]) == ic_h and info[new_pos].indic_position != ip_pre_m) {
                     // Uniscribe keeps the matra left of a Halant,ZWJ, so
                     // keep searching past it; a Halant,ZWNJ never gets here
                     // (the syllable machine ends the syllable at it).
@@ -885,11 +891,11 @@ fn finalReorderingSyllable(plan: IndicPlan, buffer: *Buffer, start: usize, end: 
                 if (ligatedAndDidntMultiply(info[i])) {
                     var new_pos = base;
                     if (!config.is_malayalam and !config.is_tamil) {
-                        while (new_pos > start and !(info[new_pos - 1].indic_category == ic_m or
-                            info[new_pos - 1].indic_category == ic_mpst or info[new_pos - 1].indic_category == ic_h)) new_pos -= 1;
+                        while (new_pos > start and !(liveCategory(info[new_pos - 1]) == ic_m or
+                            liveCategory(info[new_pos - 1]) == ic_mpst or liveCategory(info[new_pos - 1]) == ic_h)) new_pos -= 1;
                     }
-                    if (new_pos > start and info[new_pos - 1].indic_category == ic_h) {
-                        if (new_pos < end and isIndicJoiner(info[new_pos].indic_category)) new_pos += 1;
+                    if (new_pos > start and liveCategory(info[new_pos - 1]) == ic_h) {
+                        if (new_pos < end and isIndicJoiner(liveCategory(info[new_pos]))) new_pos += 1;
                     }
                     const old_pos = i;
                     buffer.mergeClusters(new_pos, old_pos + 1);
@@ -914,8 +920,7 @@ fn forEachIndicSyllable(buffer: *Buffer, plan: IndicPlan, comptime reorder: fn (
     var start: usize = 0;
     while (start < buffer.info.items.len) {
         const syl = buffer.info.items[start].indic_syllable;
-        var end = start + 1;
-        while (end < buffer.info.items.len and buffer.info.items[end].indic_syllable == syl) end += 1;
+        const end = common.nextSyllable(buffer.info.items, start);
 
         const stype = syl & 0x0F;
         if (stype == indic_syllable_consonant or stype == indic_syllable_vowel or
@@ -951,9 +956,7 @@ pub fn setupMasksIndic(buffer: *Buffer, cmap: ?Cmap) !void {
 
     var start: usize = 0;
     while (start < buffer.info.items.len) {
-        const syl = buffer.info.items[start].indic_syllable;
-        var end = start + 1;
-        while (end < buffer.info.items.len and buffer.info.items[end].indic_syllable == syl) end += 1;
+        const end = common.nextSyllable(buffer.info.items, start);
         buffer.unsafeToBreak(start, end);
         start = end;
     }

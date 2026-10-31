@@ -1,5 +1,6 @@
 // Derived from HarfBuzz (Old MIT); see THIRD_PARTY_LICENSES.
 const std = @import("std");
+const fallback_mod = @import("fallback.zig");
 const parsing = @import("../parsing.zig");
 const common = @import("common.zig");
 const map_mod = @import("map.zig");
@@ -176,7 +177,17 @@ fn cacheGlyphClasses(gdef: Gdef, info: *GlyphInfo) void {
     info.gdef_class_glyph = info.codepoint;
 }
 
-fn infoGlyphClass(gdef: Gdef, info: *GlyphInfo) u16 {
+/// hb's _hb_glyph_info_get_lig_num_comps: only a glyph of ligature class has components.
+pub fn ligNumComps(gdef: Gdef, info: *GlyphInfo) u16 {
+    return if (infoGlyphClass(gdef, info) == 2 and info.lig_comp == 0 and info.lig_id != 0) info.lig_num_comps else 1;
+}
+
+/// hb's _hb_glyph_info_get_lig_num_comps_in_ligation (hb #4969).
+fn ligNumCompsInLigation(gdef: Gdef, info: *GlyphInfo) u16 {
+    return if (info.is_multiplied and info.lig_comp != 0) 0 else ligNumComps(gdef, info);
+}
+
+pub fn infoGlyphClass(gdef: Gdef, info: *GlyphInfo) u16 {
     if (info.gdef_class_glyph != info.codepoint) cacheGlyphClasses(gdef, info);
     return info.gdef_class;
 }
@@ -1635,12 +1646,17 @@ fn applyGsubSubtable(
 
                 const lig_id: u8 = if (is_ligature) buffer.allocateLigId() else 0;
                 var last_lig_id = buffer.info.items[buffer.idx].lig_id;
-                var last_num_components: u16 = buffer.info.items[buffer.idx].lig_num_comps;
+                var last_num_components: u16 = ligNumComps(gdef, &buffer.info.items[buffer.idx]);
                 var components_so_far: u16 = last_num_components;
                 if (is_ligature) {
-                    buffer.info.items[buffer.idx].lig_id = lig_id;
-                    buffer.info.items[buffer.idx].lig_comp = 0;
-                    buffer.info.items[buffer.idx].lig_num_comps = @truncate(component_count);
+                    var total_components: u16 = last_num_components;
+                    for (match_positions[1..component_count]) |mp| total_components += ligNumCompsInLigation(gdef, &buffer.info.items[mp]);
+                    const first = &buffer.info.items[buffer.idx];
+                    first.lig_id = lig_id;
+                    first.lig_comp = 0;
+                    first.lig_num_comps = @intCast(total_components & 0x0F);
+                    // hb: a ligated nonspacing mark reads as Other_Letter from here on.
+                    if (first.fallback.nonspacing_mark) fallback_mod.pinProps(first, 'A');
                 }
 
                 try buffer.replaceGlyph(lig_glyph);
@@ -1657,13 +1673,13 @@ fn applyGsubSubtable(
                             const cur = &buffer.info.items[buffer.idx];
                             const this_comp: u16 = if (cur.lig_comp == 0) last_num_components else cur.lig_comp;
                             cur.lig_id = lig_id;
-                            cur.lig_comp = @truncate(components_so_far - last_num_components + @min(this_comp, last_num_components));
+                            cur.lig_comp = @truncate(0x0F & components_so_far - last_num_components + @min(this_comp, last_num_components));
                             cur.lig_num_comps = 1;
                         }
                         try buffer.nextGlyph();
                     }
                     last_lig_id = buffer.info.items[buffer.idx].lig_id;
-                    last_num_components = buffer.info.items[buffer.idx].lig_num_comps;
+                    last_num_components = ligNumCompsInLigation(gdef, &buffer.info.items[buffer.idx]);
                     components_so_far += last_num_components;
                     buffer.skipGlyph();
                 }

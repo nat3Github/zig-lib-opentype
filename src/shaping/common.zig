@@ -1317,6 +1317,14 @@ pub fn insertDottedCircles(
 
 pub const Tag = parsing.Font.Tag;
 
+/// hb's _hb_next_syllable: HB_MAX_SYLLABLE_LENGTH splits longer ones.
+pub fn nextSyllable(info: []const GlyphInfo, start: usize) usize {
+    const limit = start + @min(info.len - start, 64);
+    var end = start + 1;
+    while (end < limit and info[end].indic_syllable == info[start].indic_syllable) end += 1;
+    return end;
+}
+
 pub fn containsTag(tags: []const Tag, tag: Tag) bool {
     for (tags) |t| if (parsing.Font.tagEql(t, tag)) return true;
     return false;

@@ -709,7 +709,7 @@ fn shapeWithPlanImpl(
     zeroDefaultIgnorableAdvances(&buffer, buffer_direction);
     finishGposOffsets(&buffer, buffer_direction);
     if (plan.fallback_mark_positioning) if (apply_mod.HorizontalMetrics.init(font, normalized_coords)) |metrics| {
-        try fallback_mod.positionMarks(allocator, font, &metrics, normalized_coords, &buffer, buffer_direction, adjust_offsets_when_zeroing);
+        try fallback_mod.positionMarks(allocator, font, &metrics, gdef_classdef, normalized_coords, &buffer, buffer_direction, target_direction, adjust_offsets_when_zeroing);
     };
 
     // hb-ot-shape.cc hb_ot_position(): backward directions are shaped in
