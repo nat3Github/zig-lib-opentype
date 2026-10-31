@@ -7,6 +7,7 @@ const metrics_mod = @import("shaping/metrics.zig");
 const map_mod = @import("shaping/map.zig");
 const apply_mod = @import("shaping/apply.zig");
 const arabic_fallback_mod = @import("shaping/arabic_fallback.zig");
+const fallback_mod = @import("shaping/fallback.zig");
 const aat_mod = @import("shaping/aat.zig");
 const normalize_mod = @import("shaping/normalize.zig");
 const hangul_mod = @import("shaping/hangul.zig");
@@ -239,6 +240,10 @@ pub const Plan = struct {
     is_dumber: bool,
     apply_gpos: bool,
     zero_marks: bool,
+    /// hb_ot_shape_plan_t's fields of the same names.
+    fallback_glyph_classes: bool,
+    fallback_mark_positioning: bool,
+    adjust_mark_positioning_when_zeroing: bool,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -399,6 +404,16 @@ pub const Plan = struct {
             (direction == .left_to_right or direction == .right_to_left) and
             kern_data != null and parsing.Table.kern.iterate(kern_data.?) != null;
 
+        const apply_gpos = !morx_uses_kerx and font.tableData(map_mod.table_tag_gpos) != null;
+        const has_cross_kerning = apply_kern and blk: {
+            var subtables = parsing.Table.kern.iterate(kern_data.?).?;
+            while (subtables.next()) |subtable| {
+                if (subtable.cross_stream) break :blk true;
+            }
+            break :blk false;
+        };
+        const adjust_marks = !apply_gpos and !morx_uses_kerx and !has_cross_kerning;
+
         return .{
             .map = map,
             .cmap = cmap,
@@ -416,8 +431,12 @@ pub const Plan = struct {
             .kern_data = if (apply_kern) kern_data else null,
             .morx = morx,
             .is_dumber = is_dumber,
-            .apply_gpos = !morx_uses_kerx and font.tableData(map_mod.table_tag_gpos) != null,
+            .apply_gpos = apply_gpos,
             .zero_marks = !is_dumber and !morx_uses_kerx,
+            .fallback_glyph_classes = gdef_classes == null,
+            .fallback_mark_positioning = adjust_marks and script_fallback_position,
+            // hb: Apple Color Emoji assumes this isn't done when forming emoji sequences.
+            .adjust_mark_positioning_when_zeroing = adjust_marks and morx == null,
         };
     }
 
@@ -477,7 +496,7 @@ pub const PlanCache = struct {
     /// The returned pointer is only valid until the next call: inserting can
     /// rehash the map. One `shapeImpl` call never asks twice, so it holds a
     /// plan pointer for its whole run without that mattering.
-    fn getOrBuild(
+    pub fn getOrBuild(
         self: *PlanCache,
         state_allocator: std.mem.Allocator,
         font: parsing.Font,
@@ -631,6 +650,7 @@ fn shapeWithPlanImpl(
     if (is_myanmar) setupMasksMyanmar(&buffer);
     if (is_use) try setupMasksUse(&buffer, map, is_use_arabic_joining);
 
+    if (plan.fallback_glyph_classes or plan.fallback_mark_positioning) fallback_mod.prepare(&buffer, plan.fallback_mark_positioning);
     mapGlyphsFast(&buffer);
 
     const gdef_data = font.tableData(table_tag_gdef);
@@ -661,7 +681,8 @@ fn shapeWithPlanImpl(
     // USE and Myanmar zero them *before* GPOS, everything else after.
     const zero_marks_early = is_use or is_myanmar;
     const zero_marks_late = plan.zero_marks and !(zero_marks_early or is_hangul or is_khmer or indic_config != null);
-    if (zero_marks_early) zeroMarkWidthsByGdef(&buffer, gdef_classdef);
+    const adjust_offsets_when_zeroing = plan.adjust_mark_positioning_when_zeroing and (direction == .left_to_right or direction == .top_to_bottom);
+    if (zero_marks_early) zeroMarkWidthsByGdef(&buffer, gdef_classdef, adjust_offsets_when_zeroing);
     if (plan.apply_gpos) {
         buffer.updateDigest();
         var stage: u32 = 0;
@@ -670,11 +691,14 @@ fn shapeWithPlanImpl(
         }
     }
     if (plan.kern_data) |kern_data| apply_mod.applyLegacyKern(kern_data, &buffer, gdef_classdef, map.getMask(tag_kern).mask, direction);
-    if (zero_marks_late) zeroMarkWidthsByGdef(&buffer, gdef_classdef);
+    if (zero_marks_late) zeroMarkWidthsByGdef(&buffer, gdef_classdef, adjust_offsets_when_zeroing);
     // hb_ot_position_complex: ignorables lose their advance before mark
     // offsets are resolved, so a mark past one still lands on its base.
     zeroDefaultIgnorableAdvances(&buffer, direction);
     finishGposOffsets(&buffer, direction);
+    if (plan.fallback_mark_positioning) if (apply_mod.HorizontalMetrics.init(font, normalized_coords)) |metrics| {
+        try fallback_mod.positionMarks(allocator, font, &metrics, normalized_coords, &buffer, direction, adjust_offsets_when_zeroing);
+    };
 
     // hb-ot-shape.cc hb_ot_position(): backward directions are shaped in
     // logical order and flipped to visual order as the final position step.

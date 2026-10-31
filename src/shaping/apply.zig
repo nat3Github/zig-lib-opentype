@@ -171,7 +171,7 @@ fn cacheGlyphClasses(gdef: Gdef, info: *GlyphInfo) void {
     // Both are cached as u8 to keep GlyphInfo at 48 bytes; only classes
     // 1-4 (and the 1-255 markAttachmentType filter) are meaningful, so a
     // malformed out-of-range class folds to 0, which behaves identically.
-    info.gdef_class = narrowClass(glyphClass(gdef, info.codepoint));
+    info.gdef_class = if (gdef.classes == null) info.fallback.class else narrowClass(glyphClass(gdef, info.codepoint));
     info.gdef_mark_attach_class = if (info.codepoint > std.math.maxInt(u16)) 0 else narrowClass(markAttachClass(gdef, @intCast(info.codepoint)));
     info.gdef_class_glyph = info.codepoint;
 }
@@ -1527,6 +1527,12 @@ fn applyGsubSubtable(
             const lig_id = buffer.info.items[buffer.idx].lig_id;
             try buffer.replaceGlyphs(1, out);
             setGlyphProps(buffer, gcount, false, true);
+            // hb's class_guess: a split ligature's parts read as bases without GDEF.
+            const parts = buffer.outItems();
+            for (parts[parts.len - gcount..]) |*part| {
+                if (part.fallback.class == 2) part.fallback.class = 1;
+                part.gdef_class_glyph = std.math.maxInt(u32);
+            }
             // hb: a glyph already attached to a ligature keeps its lig props.
             if (lig_id == 0) {
                 const out_items = buffer.outItems();
@@ -1639,6 +1645,11 @@ fn applyGsubSubtable(
 
                 try buffer.replaceGlyph(lig_glyph);
                 setGlyphProps(buffer, 1, true, false);
+                if (is_ligature) {
+                    const ligature = &buffer.outItems()[buffer.outItems().len - 1];
+                    ligature.fallback.class = 2;
+                    ligature.gdef_class_glyph = std.math.maxInt(u32);
+                }
                 var k: usize = 1;
                 while (k < component_count) : (k += 1) {
                     while (buffer.idx < match_positions[k]) {
@@ -2395,16 +2406,14 @@ fn applySpaceFallbackAdvances(
     }
 }
 
-/// Ported from hb-ot-shape.cc's `zero_mark_widths_by_gdef`, called after
-/// GPOS with `adjust_offsets` hardcoded false: real hb only passes `true`
-/// when the font has no GPOS table at all (`!plan->apply_gpos`), a case this
-/// port doesn't otherwise support (would also require the never-ported
-/// fallback mark-positioning system) - so this covers the common
-/// font-has-GPOS case exactly and degrades gracefully (mark advances still
-/// zeroed, offsets just not backfilled) in the rare no-GPOS one.
-pub fn zeroMarkWidthsByGdef(buffer: *Buffer, gdef: Gdef) void {
+/// Ported from hb-ot-shape.cc's `zero_mark_widths_by_gdef`.
+pub fn zeroMarkWidthsByGdef(buffer: *Buffer, gdef: Gdef, adjust_offsets: bool) void {
     for (buffer.info.items, buffer.pos.items) |*glyph_info, *pos| {
         if (isMarkGlyph(gdef, glyph_info)) {
+            if (adjust_offsets) {
+                pos.x_offset -= pos.x_advance;
+                pos.y_offset -= pos.y_advance;
+            }
             pos.x_advance = 0;
             pos.y_advance = 0;
         }

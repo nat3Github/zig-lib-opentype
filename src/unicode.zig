@@ -2412,6 +2412,11 @@ pub fn isUnicodeMark(codepoint: u21) bool {
     return packedContains(&tables.unicode_mark_ranges, codepoint);
 }
 
+/// General_Category is Mn.
+pub fn isNonspacingMark(codepoint: u21) bool {
+    return isUnicodeMark(codepoint) and !packedContains(&tables.spacing_or_enclosing_mark_ranges, codepoint);
+}
+
 /// Bidi_Mirroring_Glyph, or `codepoint` itself when it has none.
 pub fn bidiMirror(codepoint: u21) u21 {
     if (codepoint <= 0xFFFF and !bmpSetContains(&tables.bidi_mirroring_bmp_index, &tables.bidi_mirroring_bmp_words, @intCast(codepoint))) return codepoint;

@@ -124,6 +124,20 @@ pub const GlyphInfo = struct {
     /// entries fall back to the table lookup, never to a wrong answer.
     ccc_codepoint: u32 = std.math.maxInt(u32),
     ccc: u8 = 0,
+    /// Read by shaping/fallback.zig, whose `prepare` fills both for fonts
+    /// without GDEF glyph classes or GPOS.
+    fallback: FallbackProps = .{},
+    fallback_ccc: u8 = 0,
+};
+
+/// hb's unicode_props and synthesized glyph_props: they stay with the glyph
+/// through substitution, when `codepoint` no longer holds Unicode.
+pub const FallbackProps = packed struct(u8) {
+    /// GDEF-numbered: stands in for GlyphClassDef, 0 when `prepare` didn't run.
+    class: u3 = 0,
+    unicode_mark: bool = false,
+    nonspacing_mark: bool = false,
+    unused: u3 = 0,
 };
 
 /// hb-unicode.hh's `space_t`. The `em_*` values double as the divisor of an
