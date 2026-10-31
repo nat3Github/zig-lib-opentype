@@ -343,6 +343,25 @@ fn matchForward(infos: []GlyphInfo, gdef: Gdef, lookup_flags: u32, skip: Skip, s
     return null;
 }
 
+/// hb's match_input: marks attached to different components of an earlier
+/// ligature don't ligate or match with each other, unless that ligature's
+/// base is itself skipped by this lookup.
+fn ligComponentMayMatch(buffer: *Buffer, gdef: Gdef, lookup_flags: u32, position: usize) bool {
+    const first = buffer.info.items[buffer.idx];
+    const this = buffer.info.items[position];
+    if (first.lig_id == 0 or first.lig_comp == 0) {
+        return this.lig_id == 0 or this.lig_comp == 0 or this.lig_id == first.lig_id;
+    }
+    if (first.lig_id == this.lig_id and first.lig_comp == this.lig_comp) return true;
+    const out = buffer.outItems();
+    var j = out.len;
+    while (j != 0 and out[j - 1].lig_id == first.lig_id) {
+        j -= 1;
+        if (out[j].lig_comp == 0) return !matchesLookupProps(&out[j], gdef, lookup_flags);
+    }
+    return false;
+}
+
 const ComponentMatcher = struct {
     glyph: u16,
     lookup_mask: u32,
@@ -1146,6 +1165,7 @@ fn applyContextCore(
         while (i < offs.input_count) : (i += 1) {
             const slot = SlotMatcher{ .reader = reader, .mode = offs.input_mode, .off = offs.input_base + @as(usize, i) * 2 };
             const next = try matchForward(buffer.info.items, gdef, lookup_flags, joiners.direct(table_index), prev + 1, slot) orelse return false;
+            if (!ligComponentMayMatch(buffer, gdef, lookup_flags, next)) return false;
             positions[i] = next;
             prev = next;
         }
@@ -1620,6 +1640,10 @@ fn applyGsubSubtable(
                         matched = false;
                         break;
                     };
+                    if (!ligComponentMayMatch(buffer, gdef, lookup_flags, next)) {
+                        matched = false;
+                        break;
+                    }
                     match_positions[ci + 1] = next;
                 }
                 if (!matched) continue;
