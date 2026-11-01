@@ -441,8 +441,7 @@ pub const Buffer = struct {
     }
 
     /// hb_buffer_t::enter's budgets, with hb-limits.hh's factors.
-    pub fn enter(self: *Buffer) void {
-        const input_len = self.info.items.len;
+    pub fn enter(self: *Buffer, input_len: usize) void {
         self.max_len = @max(std.math.mul(usize, input_len, 256) catch std.math.maxInt(usize), 65536);
         self.max_ops = @max(std.math.mul(i64, @intCast(input_len), 4096) catch std.math.maxInt(i64), 65536);
     }
@@ -995,6 +994,14 @@ pub const Buffer = struct {
             // The splice below reads the output while writing `info`, so the
             // two must not be the same array.
             try self.unsplitToSplit();
+            // hb's shift_forward charges the unread input when too few slots are free.
+            if (self.idx < count) {
+                self.max_ops -= @intCast(self.info.items.len - self.idx);
+                if (self.max_ops < 0) {
+                    self.successful = false;
+                    return;
+                }
+            }
             // The rewound glyphs take over the consumed slots before idx, so
             // repeated rewinds leave `info` the same size (hb's shift_forward
             // only when too few slots are free).

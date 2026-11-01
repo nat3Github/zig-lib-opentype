@@ -612,8 +612,8 @@ fn shapeWithPlanImpl(
     const map = plan.map;
     // hb initializes masks before any preprocessing, so glyphs inserted or
     // decomposed later inherit them.
+    buffer.enter(codepoints.len);
     appendCodepointsFormingClusters(&buffer, codepoints, map.global_mask);
-    buffer.enter();
 
     // Everything below follows hb's buffer->props.direction; the plan and
     // mirroring keep the requested direction, hb's target_direction.

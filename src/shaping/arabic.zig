@@ -50,6 +50,7 @@ const tag_rlig = Tag{ 'r', 'l', 'i', 'g' };
 pub const tag_liga = Tag{ 'l', 'i', 'g', 'a' };
 pub const tag_clig = Tag{ 'c', 'l', 'i', 'g' };
 const tag_mset = Tag{ 'm', 's', 'e', 't' };
+const tag_rclt = Tag{ 'r', 'c', 'l', 't' };
 
 /// Same order as `arabic_features`/`hb_arabic_joining_type_t`'s first 6
 /// values (U/L/R/D/ALAPH/DALATH_RISH) - `unicode.ArabicJoiningType`'s
@@ -92,6 +93,7 @@ fn arabicJoining(buffer: *Buffer) void {
         const entry = arabic_state_table[state][@backingInt(jt)];
         if (entry.prev_action != .none and prev != null) {
             buffer.info.items[prev.?].arabic_shaping_action = @backingInt(entry.prev_action);
+            buffer.unsafeToBreak(prev.?, i + 1);
         }
         info.arabic_shaping_action = @backingInt(entry.curr_action);
         prev = i;
@@ -103,6 +105,7 @@ fn arabicJoining(buffer: *Buffer) void {
         const entry = arabic_state_table[state][@backingInt(jt)];
         if (entry.prev_action != .none and prev != null) {
             buffer.info.items[prev.?].arabic_shaping_action = @backingInt(entry.prev_action);
+            buffer.unsafeToBreak(prev.?, buffer.info.items.len);
         }
         break;
     }
@@ -140,9 +143,8 @@ pub fn collectFeaturesArabic(map_builder: *MapBuilder, is_arabic_script: bool) !
     try map_builder.enableFeature(tag_rlig, .{ .manual_zwj = true, .has_fallback = true }, 1);
     if (is_arabic_script) try map_builder.addGsubPause(.arabic_fallback);
     try map_builder.enableFeature(tag_calt, manual_zwj, 1);
-    // hb pauses here unless 'rclt' was already registered, which it never
-    // is this early.
-    try map_builder.addGsubPause(.none);
+    // Without the pause rclt and calt share a stage, so a lookup both reference runs once.
+    if (!try map_builder.hasFeature(tag_rclt)) try map_builder.addGsubPause(.none);
     try map_builder.enableFeature(tag_liga, manual_zwj, 1);
     try map_builder.enableFeature(tag_clig, manual_zwj, 1);
     try map_builder.enableFeature(tag_mset, manual_zwj, 1);

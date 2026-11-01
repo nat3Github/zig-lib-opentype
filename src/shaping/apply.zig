@@ -495,6 +495,8 @@ fn applyMarkAttach(
     const mark_anchor = try readAnchor(gdef, mark_array, rec_off + 2) orelse return false;
     const glyph_anchor = try readAnchorMatrixCell(gdef, anchor_matrix, row_index, mark_class, class_count) orelse return false;
 
+    buffer.unsafeToBreak(glyph_pos, buffer.idx + 1);
+
     const horizontal = direction == .left_to_right or direction == .right_to_left;
     const base_offset = resolveCrossOffset(buffer, glyph_pos, horizontal);
 
@@ -711,6 +713,7 @@ fn applyGposCursive(
     const exit_anchor = try readAnchor(gdef, reader, 6 + @as(usize, prev_index) * 4 + 2) orelse return false;
 
     const j = buffer.idx;
+    buffer.unsafeToBreak(i, j + 1);
     switch (direction) {
         .left_to_right => {
             buffer.posAt(i).x_advance = exit_anchor.x + buffer.posAt(i).x_offset;
@@ -835,23 +838,36 @@ fn valueRecordSize(format: u16) usize {
     return @as(usize, @popCount(@as(u8, @truncate(format)))) * 2;
 }
 
-fn applyValueRecord(gdef: Gdef, reader: parsing.Table.Layout.SubtableReader, offset: usize, format: u16, pos: *GlyphPosition, direction: Direction) parsing.Font.ParseError!void {
+fn applyValueRecord(gdef: Gdef, reader: parsing.Table.Layout.SubtableReader, offset: usize, format: u16, pos: *GlyphPosition, direction: Direction) parsing.Font.ParseError!bool {
     const horizontal = direction == .left_to_right or direction == .right_to_left;
     var rel = offset;
+    var worked = false;
     if (format & 0x0001 != 0) {
-        pos.x_offset += try reader.i16At(rel);
+        const value = try reader.i16At(rel);
+        pos.x_offset += value;
+        worked = worked or value != 0;
         rel += 2;
     }
     if (format & 0x0002 != 0) {
-        pos.y_offset += try reader.i16At(rel);
+        const value = try reader.i16At(rel);
+        pos.y_offset += value;
+        worked = worked or value != 0;
         rel += 2;
     }
     if (format & 0x0004 != 0) {
-        if (horizontal) pos.x_advance += try reader.i16At(rel);
+        if (horizontal) {
+            const value = try reader.i16At(rel);
+            pos.x_advance += value;
+            worked = worked or value != 0;
+        }
         rel += 2;
     }
     if (format & 0x0008 != 0) {
-        if (!horizontal) pos.y_advance -= try reader.i16At(rel);
+        if (!horizontal) {
+            const value = try reader.i16At(rel);
+            pos.y_advance -= value;
+            worked = worked or value != 0;
+        }
         rel += 2;
     }
     if (format & 0x0010 != 0) {
@@ -869,6 +885,7 @@ fn applyValueRecord(gdef: Gdef, reader: parsing.Table.Layout.SubtableReader, off
     if (format & 0x0080 != 0) {
         if (!horizontal) pos.y_advance -= deviceDelta(gdef, reader, try reader.u16At(rel));
     }
+    return worked;
 }
 
 /// How a single backtrack/input/lookahead position is tested against the
@@ -926,6 +943,7 @@ const ContextOffsets = struct {
     input_base: usize,
     input_mode: MatchMode = .coverage,
     skip_first: bool = false,
+    is_chain: bool = false,
     lookahead_count: u16,
     lookahead_base: usize,
     lookahead_mode: MatchMode = .coverage,
@@ -975,6 +993,7 @@ fn readChainContextFormat3Offsets(reader: parsing.Table.Layout.SubtableReader) p
     const lookup_count = try reader.u16At(off);
     off += 2;
     return .{
+        .is_chain = true,
         .backtrack_count = backtrack_count,
         .backtrack_base = backtrack_base,
         .input_count = input_count,
@@ -1045,6 +1064,7 @@ fn readChainRuleOffsets(
     const lookup_count = try rule.u16At(off);
     off += 2;
     return .{
+        .is_chain = true,
         .backtrack_count = backtrack_count,
         .backtrack_base = backtrack_base,
         .backtrack_mode = backtrack_mode,
@@ -1172,13 +1192,13 @@ fn applyContextCore(
     }
     const end_pos = positions[offs.input_count - 1] + 1;
 
+    var unsafe_end = end_pos;
     {
         var i: u16 = 0;
-        var pos = end_pos;
         while (i < offs.lookahead_count) : (i += 1) {
             const slot = SlotMatcher{ .reader = reader, .mode = offs.lookahead_mode, .off = offs.lookahead_base + @as(usize, i) * 2 };
-            const next = try matchForward(buffer.info.items, gdef, lookup_flags, joiners.contextual(table_index), pos, slot) orelse return false;
-            pos = next + 1;
+            const next = try matchForward(buffer.info.items, gdef, lookup_flags, joiners.contextual(table_index), unsafe_end, slot) orelse return false;
+            unsafe_end = next + 1;
         }
     }
 
@@ -1194,6 +1214,11 @@ fn applyContextCore(
             else
                 try matchBackward(buffer.info.items, gdef, lookup_flags, joiners.contextual(table_index), in_prev, slot) orelse return false;
             if (table_index == 0) out_prev = pos else in_prev = pos;
+        }
+        if (offs.is_chain) {
+            buffer.unsafeToBreakFromOutBuffer(if (table_index == 0) out_prev else in_prev, unsafe_end);
+        } else {
+            buffer.unsafeToBreak(buffer.idx, end_pos);
         }
     }
 
@@ -1443,23 +1468,24 @@ fn applyReverseChainSingleSubst(
     if (index >= sub_count) return false;
     if (backtrack_count > max_context_length or lookahead_count > max_context_length) return false;
 
+    var prev = buffer.idx;
     {
         var i: u16 = 0;
-        var prev = buffer.idx;
         while (i < backtrack_count) : (i += 1) {
             const slot = SlotMatcher{ .reader = reader, .mode = .coverage, .off = backtrack_base + @as(usize, i) * 2 };
             prev = try matchBackward(buffer.info.items, gdef, lookup_flags, joiners.contextual(0), prev, slot) orelse return false;
         }
     }
+    var pos = buffer.idx + 1;
     {
         var i: u16 = 0;
-        var pos = buffer.idx + 1;
         while (i < lookahead_count) : (i += 1) {
             const slot = SlotMatcher{ .reader = reader, .mode = .coverage, .off = lookahead_base + @as(usize, i) * 2 };
             pos = (try matchForward(buffer.info.items, gdef, lookup_flags, joiners.contextual(0), pos, slot) orelse return false) + 1;
         }
     }
 
+    buffer.unsafeToBreakFromOutBuffer(prev, pos);
     const new_gid = try reader.u16At(sub_base + @as(usize, index) * 2);
     buffer.info.items[buffer.idx].codepoint = new_gid;
     buffer.info.items[buffer.idx].is_substituted = true;
@@ -1761,6 +1787,16 @@ fn applyGsubSubtable(
     }
 }
 
+fn finishPairPos(buffer: *Buffer, second: usize, applied: bool, has_second_value: bool) void {
+    if (applied) buffer.unsafeToBreak(buffer.idx, second + 1);
+    var next = second;
+    if (has_second_value) {
+        next += 1;
+        buffer.unsafeToBreak(buffer.idx, next + 1);
+    }
+    buffer.idx = next;
+}
+
 fn applyGposSubtable(
     layout: parsing.Table.Layout,
     lookup_type: u16,
@@ -1787,7 +1823,7 @@ fn applyGposSubtable(
             switch (format) {
                 1 => {
                     const vf = try reader.u16At(4);
-                    try applyValueRecord(gdef, reader, 6, vf, buffer.curPos(0), direction);
+                    _ = try applyValueRecord(gdef, reader, 6, vf, buffer.curPos(0), direction);
                     buffer.idx += 1;
                     return true;
                 },
@@ -1796,7 +1832,7 @@ fn applyGposSubtable(
                     const count = try reader.u16At(6);
                     if (idx >= count) return false;
                     const stride = valueRecordSize(vf);
-                    try applyValueRecord(gdef, reader, 8 + idx * stride, vf, buffer.curPos(0), direction);
+                    _ = try applyValueRecord(gdef, reader, 8 + idx * stride, vf, buffer.curPos(0), direction);
                     buffer.idx += 1;
                     return true;
                 },
@@ -1831,9 +1867,9 @@ fn applyGposSubtable(
                         const rec_off = 2 + @as(usize, mid) * rec_size;
                         const sg = try pset.u16At(rec_off);
                         if (sg == second_gid) {
-                            if (len1 > 0) try applyValueRecord(gdef, pset, rec_off + 2, vf1, buffer.curPos(0), direction);
-                            if (len2 > 0) try applyValueRecord(gdef, pset, rec_off + 2 + len1, vf2, buffer.curPos(second_pos_offset), direction);
-                            buffer.idx = next + @as(usize, if (len2 > 0) 1 else 0);
+                            const applied_first = len1 > 0 and try applyValueRecord(gdef, pset, rec_off + 2, vf1, buffer.curPos(0), direction);
+                            const applied_second = len2 > 0 and try applyValueRecord(gdef, pset, rec_off + 2 + len1, vf2, buffer.curPos(second_pos_offset), direction);
+                            finishPairPos(buffer, next, applied_first or applied_second, len2 > 0);
                             return true;
                         }
                         if (sg < second_gid) lo = mid + 1 else hi = mid;
@@ -1854,9 +1890,9 @@ fn applyGposSubtable(
                     const len2 = valueRecordSize(vf2);
                     const rec_size = len1 + len2;
                     const rec_off = 16 + (@as(usize, k1) * class2count + k2) * rec_size;
-                    if (len1 > 0) try applyValueRecord(gdef, reader, rec_off, vf1, buffer.curPos(0), direction);
-                    if (len2 > 0) try applyValueRecord(gdef, reader, rec_off + len1, vf2, buffer.curPos(second_pos_offset), direction);
-                    buffer.idx = next + @as(usize, if (len2 > 0) 1 else 0);
+                    const applied_first = len1 > 0 and try applyValueRecord(gdef, reader, rec_off, vf1, buffer.curPos(0), direction);
+                    const applied_second = len2 > 0 and try applyValueRecord(gdef, reader, rec_off + len1, vf2, buffer.curPos(second_pos_offset), direction);
+                    finishPairPos(buffer, next, applied_first or applied_second, len2 > 0);
                     return true;
                 },
                 else => return false,
@@ -2081,7 +2117,7 @@ fn applyLookup(
     }
 
     if (table_index == 0) buffer.clearOutput();
-    while (buffer.idx < buffer.len()) {
+    while (buffer.idx < buffer.len() and buffer.successful) {
         // hb's `apply_forward`: find the next applicable glyph in a tight
         // loop, then move the rejected run to the output in one step.
         const infos = buffer.info.items;
