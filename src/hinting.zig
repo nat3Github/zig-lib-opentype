@@ -149,7 +149,6 @@ pub const Limits = struct {
 pub const Error = error{
     OutOfMemory,
     StackOverflow,
-    StackUnderflow,
     CodeOverflow,
     NestedDefs,
     TooManyFunctionDefs,
@@ -883,7 +882,8 @@ pub const Interpreter = struct {
         // rather than the generic pop/push machinery (matches FreeType:
         // IF's stack effect is handled specially before the counted path).
         if (op == 0x58) {
-            if (self.top < 1) return error.StackUnderflow;
+            // TT_RunIns reads missing arguments as 0.
+            if (self.top == 0) return self.insIf(0);
             self.top -= 1;
             return self.insIf(self.stack[self.top]);
         }
