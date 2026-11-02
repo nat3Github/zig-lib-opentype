@@ -221,11 +221,16 @@ pub const Renderer = struct {
         }
         errdefer if (cff_context) |ctx| state_allocator.destroy(ctx);
 
+        // FreeType's tt_face_init: only an empty glyf may go without loca.
+        const glyf_data = font.tableData(.{ 'g', 'l', 'y', 'f' });
+        const loca_data = font.tableData(.{ 'l', 'o', 'c', 'a' });
+        if (loca_data == null and glyf_data != null and glyf_data.?.len != 0) return error.InvalidTableFormat;
+
         var renderer: Renderer = .{
             .font = font,
             .head = head,
-            .glyf_data = font.tableData(.{ 'g', 'l', 'y', 'f' }),
-            .loca_data = font.tableData(.{ 'l', 'o', 'c', 'a' }),
+            .glyf_data = if (loca_data == null) null else glyf_data,
+            .loca_data = loca_data,
             .cff_data = font.tableData(.{ 'C', 'F', 'F', ' ' }),
             .cff_context = cff_context,
             .cff2_data = font.tableData(.{ 'C', 'F', 'F', '2' }),
