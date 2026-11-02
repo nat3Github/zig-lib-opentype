@@ -916,7 +916,7 @@ pub const Interpreter = struct {
         var args_index: i64 = @as(i64, self.top) - counts.pop;
         if (args_index < 0) {
             var i: u32 = 0;
-            while (i < counts.push) : (i += 1) self.stack[i] = 0;
+            while (i < counts.pop) : (i += 1) self.stack[i] = 0;
             args_index = 0;
         }
         const new_top: i64 = args_index + counts.push;

@@ -735,8 +735,9 @@ fn sbixBox(
         const scale: f32 = @as(f32, @floatFromInt(ppem)) / @as(f32, @floatFromInt(strike_ppem));
         width = @intFromFloat(@round(@as(f32, @floatFromInt(width)) * scale));
         rows = @intFromFloat(@round(@as(f32, @floatFromInt(rows)) * scale));
-        // A tiny strike ppem makes the upscale font-controlled and unbounded.
-        if (width > parsing.png.max_dimension or rows > parsing.png.max_dimension) return null;
+        // A tiny strike ppem makes the upscale font-controlled.
+        const max_dimension = common.maxBitmapDimension(@floatFromInt(ppem));
+        if (width > max_dimension or rows > max_dimension) return null;
         origin_offset_x = @intFromFloat(std.math.clamp(@round(@as(f32, @floatFromInt(origin_offset_x)) * scale), std.math.minInt(i16), std.math.maxInt(i16)));
         origin_offset_y = @intFromFloat(std.math.clamp(@round(@as(f32, @floatFromInt(origin_offset_y)) * scale), std.math.minInt(i16), std.math.maxInt(i16)));
     }
@@ -800,8 +801,9 @@ fn cbdtBox(strike_ppem: u16, ppem: u16, dimensions: parsing.Table.CBLC.Dimension
     const scale: f32 = @as(f32, @floatFromInt(ppem)) / @as(f32, @floatFromInt(strike_ppem));
     const width: u32 = @intFromFloat(@round(@as(f32, @floatFromInt(dimensions.width)) * scale));
     const rows: u32 = @intFromFloat(@round(@as(f32, @floatFromInt(dimensions.height)) * scale));
-    // A tiny strike ppem makes the upscale font-controlled and unbounded.
-    if (width > parsing.png.max_dimension or rows > parsing.png.max_dimension) return null;
+    // A tiny strike ppem makes the upscale font-controlled.
+    const max_dimension = common.maxBitmapDimension(@floatFromInt(ppem));
+    if (width > max_dimension or rows > max_dimension) return null;
     return .{
         .width = width,
         .rows = rows,
