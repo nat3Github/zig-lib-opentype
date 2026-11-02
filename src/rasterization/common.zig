@@ -35,6 +35,15 @@ pub fn upscale(x: i32) i32 {
     return x * (one_pixel >> 6);
 }
 
+/// hb's HB_RASTER_MAX_BUFFER_SIZE.
+const max_canvas_bytes = 1 << 30;
+
+fn allocCanvas(allocator: std.mem.Allocator, width: u32, rows: u32) std.mem.Allocator.Error![]u8 {
+    const bytes = @as(u64, width) * rows * 4;
+    if (bytes > max_canvas_bytes) return error.OutOfMemory;
+    return allocator.alloc(u8, @intCast(bytes));
+}
+
 /// Composites a flat op list (painter's-algorithm order, src-over) into a
 /// single RGBA canvas sized to the union of all layers — shared by
 /// `rasterizeColr`'s top-level result and `renderSubgraph`'s
@@ -67,7 +76,7 @@ pub fn compositeOpsToCanvas(
 
     const width: u32 = @intCast(canvas.right - canvas.left);
     const rows: u32 = @intCast(canvas.top - canvas.bottom);
-    const pixels = try allocator.alloc(u8, @as(usize, width) * @as(usize, rows) * 4);
+    const pixels = try allocCanvas(allocator, width, rows);
     @memset(pixels, 0);
 
     for (ops) |op| {
@@ -901,7 +910,7 @@ pub fn blendCanvases(allocator: std.mem.Allocator, backdrop: BitmapRgba8bit, sou
 
     const width: u32 = @intCast(right - left);
     const rows: u32 = @intCast(top - bottom);
-    const pixels = try allocator.alloc(u8, @as(usize, width) * @as(usize, rows) * 4);
+    const pixels = try allocCanvas(allocator, width, rows);
 
     var row: u32 = 0;
     while (row < rows) : (row += 1) {

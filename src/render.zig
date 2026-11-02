@@ -75,6 +75,11 @@ pub const Run = struct {
 };
 
 pub const InitError = parsing.Font.ParseError || std.mem.Allocator.Error;
+/// A `Run` keeps every bitmap alive, and a native color strike is up to 16 MiB
+/// per glyph. Same budget and skip as hb-raster's HB_RASTER_MAX_PAINT_WORK:
+/// glyphs after it is spent stay empty.
+const max_run_bitmap_bytes = 1 << 26;
+
 pub const RenderError = rasterization.RasterizeColrError ||
     rasterization.RasterizeSbixError ||
     rasterization.RasterizeCbdtError ||
@@ -617,6 +622,7 @@ pub const Renderer = struct {
         const scale = self.pixelScale();
         var pen_x: i32 = 0;
         var pen_y: i32 = 0;
+        var bytes_left: i64 = max_run_bitmap_bytes;
 
         for (0..buffer.len()) |i| {
             const glyph_id: u16 = @intCast(buffer.info.items[i].codepoint);
@@ -632,7 +638,11 @@ pub const Renderer = struct {
             pen_x += rasterization.ftMulFix(pos.x_advance, scale);
             pen_y += rasterization.ftMulFix(pos.y_advance, scale);
 
-            const rendered = try self.renderGlyph(glyph_id, phase, scratch_allocator, output_allocator);
+            const rendered: RenderedGlyph = if (bytes_left > 0)
+                try self.renderGlyph(glyph_id, phase, scratch_allocator, output_allocator)
+            else
+                .{ .bitmap = .empty, .is_color = false };
+            bytes_left -= @intCast(rendered.bitmap.pixels_row_major.len);
             glyphs[i] = .{ .bitmap = rendered.bitmap, .origin_x = origin_x_px, .origin_y = origin_y_px, .is_color = rendered.is_color };
             built += 1;
         }

@@ -38,6 +38,10 @@ pub const ColrWalker = struct {
     /// hb's HB_MAX_GRAPH_EDGE_COUNT: the depth cap alone still lets
     /// PaintColrLayers fan out 255-wide at every level.
     edges_left: u32 = 2048,
+    /// hb-raster's HB_RASTER_MAX_PAINT_WORK, charged in bytes held: width and
+    /// depth caps multiply with per-layer bitmap size. Once spent, outlines are
+    /// skipped; one overshoot past zero is allowed.
+    work_left: i64 = 1 << 26,
 
     pub fn deinit(self: *ColrWalker) void {
         freeOps(self.scratch_allocator, self.ops.items);
@@ -86,6 +90,10 @@ pub const ColrWalker = struct {
 
     pub fn drawGlyph(self: *ColrWalker, glyph_id: u16, matrix: Affine, paint: CoverageMaskFillSource) RasterizeColrError!void {
         if (paint == .solid and paint.solid.alpha <= 0) return;
+        if (self.work_left <= 0) {
+            paint.free(self.scratch_allocator);
+            return;
+        }
         errdefer paint.free(self.scratch_allocator);
         const bitmap = try self.outlineBitmap(glyph_id, matrix);
         errdefer bitmap.deinit(self.scratch_allocator);
@@ -94,6 +102,7 @@ pub const ColrWalker = struct {
             paint.free(self.scratch_allocator);
             return;
         }
+        self.work_left -= @intCast(bitmap.pixels_row_major.len);
         try self.ops.append(self.scratch_allocator, .{ .bitmap = bitmap, .paint = paint });
     }
 
@@ -113,7 +122,9 @@ pub const ColrWalker = struct {
             self.ops = saved_ops;
         }
         try self.walkPaint(reader, matrix, depth);
-        return common.compositeOpsToCanvas(self.scratch_allocator, self.ops.items, self.coverage_contrast, null);
+        const canvas = try common.compositeOpsToCanvas(self.scratch_allocator, self.ops.items, self.coverage_contrast, null);
+        self.work_left -= @intCast(canvas.pixels_row_major.len);
+        return canvas;
     }
 
     fn delta(self: ColrWalker, var_index_base: u32, field: u32) f64 {
@@ -310,6 +321,7 @@ pub const ColrWalker = struct {
 
                 const composited = try common.blendCanvases(self.scratch_allocator, backdrop_canvas, source_canvas, mode);
                 errdefer self.scratch_allocator.free(composited.pixels_row_major);
+                self.work_left -= @intCast(composited.pixels_row_major.len);
                 if (composited.width == 0 or composited.rows == 0) {
                     self.scratch_allocator.free(composited.pixels_row_major);
                     return;
