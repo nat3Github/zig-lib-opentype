@@ -4160,8 +4160,7 @@ pub const Table = struct {
             const num_layer_records = std.mem.readInt(u16, data[12..][0..2], .big);
             const index = @as(u32, first_layer_index) + i;
             if (index >= num_layer_records) return error.InvalidTableFormat;
-            const pos = layer_records_offset + index * 4;
-            if (pos + 4 > data.len) return error.UnexpectedEndOfData;
+            const pos = offsetWithin(data, @as(u64, layer_records_offset) + index * 4, 4) orelse return error.UnexpectedEndOfData;
             return .{
                 .glyph_id = std.mem.readInt(u16, data[pos..][0..2], .big),
                 .palette_index = std.mem.readInt(u16, data[pos + 2 ..][0..2], .big),
@@ -4189,7 +4188,7 @@ pub const Table = struct {
                 const gid = std.mem.readInt(u16, data[pos..][0..2], .big);
                 if (gid == glyph_id) {
                     const rel_offset = std.mem.readInt(u32, data[pos + 2 ..][0..4], .big);
-                    const abs = base_glyph_list_offset + rel_offset;
+                    const abs = std.math.add(u32, base_glyph_list_offset, rel_offset) catch return error.UnexpectedEndOfData;
                     if (abs >= data.len) return error.UnexpectedEndOfData;
                     return abs;
                 }
@@ -4207,12 +4206,11 @@ pub const Table = struct {
             if (layer_list_offset == 0) return error.InvalidTableFormat;
             if (@as(u64, layer_list_offset) + 4 > data.len) return error.UnexpectedEndOfData;
             const num_layers = std.mem.readInt(u32, data[layer_list_offset..][0..4], .big);
-            const index = first_layer_index + i;
+            const index = std.math.add(u32, first_layer_index, i) catch return error.InvalidTableFormat;
             if (index >= num_layers) return error.InvalidTableFormat;
-            const pos = layer_list_offset + 4 + index * 4;
-            if (pos + 4 > data.len) return error.UnexpectedEndOfData;
+            const pos = offsetWithin(data, @as(u64, layer_list_offset) + 4 + @as(u64, index) * 4, 4) orelse return error.UnexpectedEndOfData;
             const rel_offset = std.mem.readInt(u32, data[pos..][0..4], .big);
-            const abs = layer_list_offset + rel_offset;
+            const abs = std.math.add(u32, layer_list_offset, rel_offset) catch return error.UnexpectedEndOfData;
             if (abs >= data.len) return error.UnexpectedEndOfData;
             return abs;
         }
@@ -4606,8 +4604,8 @@ pub const Table = struct {
         /// `null` for glyphs with no bitmap at this strike.
         fn glyphRecordRange(data: []const u8, header: IndexSubtableHeader, glyph_id: u16) (Font.ParseError || GraphicError)!?struct { start: u64, end: u64 } {
             const p = header.subtable_pos + 8;
-            var rel_start: u32 = undefined;
-            var rel_end: u32 = undefined;
+            var rel_start: u64 = undefined;
+            var rel_end: u64 = undefined;
             switch (header.index_format) {
                 1 => {
                     const off = p + 4 * @as(usize, glyph_id - header.first_glyph_id);
@@ -4619,7 +4617,7 @@ pub const Table = struct {
                 2 => {
                     if (p + 4 > data.len) return error.UnexpectedEndOfData;
                     const image_size = std.mem.readInt(u32, data[p..][0..4], .big);
-                    const idx = @as(u32, glyph_id - header.first_glyph_id);
+                    const idx = @as(u64, glyph_id - header.first_glyph_id);
                     rel_start = image_size * idx;
                     rel_end = rel_start + image_size;
                 },
