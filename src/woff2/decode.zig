@@ -603,6 +603,8 @@ fn processCommands(
     defer br_state.* = br_local;
     const br = &br_local;
     while (true) {
+        // An empty dictionary transform makes no progress on the metablock length.
+        if (br.overran()) return error.Corrupt;
         if (dec.block_length[1] == 0) {
             try decodeBlockTypeAndLength(dec, block_type_trees, block_len_trees, br, input, 1);
             dec.htree_command_index = dec.block_type_rb[3];
@@ -837,7 +839,8 @@ pub fn decompress(gpa: std.mem.Allocator, compressed: []const u8, output: []u8) 
     // The bit reader's fast paths overread past avail_in; pad so those
     // overreads stay in-bounds. Bookkeeping underflow past this point is
     // harmless since none of the Safe*/CheckInputAmount paths are used.
-    const padded = try arena.alloc(u8, compressed.len + 64);
+    const padded = try gpa.alloc(u8, compressed.len + 64);
+    defer gpa.free(padded);
     @memcpy(padded[0..compressed.len], compressed);
     @memset(padded[compressed.len..], 0);
 
@@ -882,6 +885,8 @@ pub fn decompress(gpa: std.mem.Allocator, compressed: []const u8, output: []u8) 
     while (true) {
         metablocks += 1;
         if (metablocks > max_metablocks) return error.Corrupt;
+        // Each metablock decodes its own tables: without this, memory grows per metablock.
+        _ = arena_state.reset(.retain_capacity);
         const is_last = try decodeOneMetablock(&dec, arena, &br, padded);
         if (is_last) break;
     }
@@ -902,4 +907,81 @@ test "decompress: rejects output size mismatch" {
     const input = [_]u8{ 0x1b, 0x13, 0x00, 0x00, 0xa4, 0xb0, 0xb2, 0xea, 0x81, 0x47, 0x02, 0x8a };
     var output: [19]u8 = undefined;
     try std.testing.expectError(error.Corrupt, decompress(std.testing.allocator, &input, &output));
+}
+
+const TestStream = struct {
+    bytes: std.ArrayList(u8) = .empty,
+    bit_count: usize = 0,
+
+    fn put(self: *TestStream, value: u32, width: u5) !void {
+        for (0..width) |bit_index| {
+            if (self.bit_count % 8 == 0) try self.bytes.append(std.testing.allocator, 0);
+            const bit: u8 = @intCast((value >> @intCast(bit_index)) & 1);
+            self.bytes.items[self.bytes.items.len - 1] |= bit << @intCast(self.bit_count % 8);
+            self.bit_count += 1;
+        }
+    }
+
+    fn simpleCode(self: *TestStream, symbol: u32, symbol_width: u5) !void {
+        try self.put(1, 2);
+        try self.put(0, 2);
+        try self.put(symbol, symbol_width);
+    }
+
+    // One tree of each kind, each with a single symbol: every command costs no bits.
+    fn compressedMetablock(self: *TestStream, len: u32, literal: u32, command: u32, distance: u32) !void {
+        try self.put(0, 1);
+        try self.put(0, 2);
+        try self.put(len - 1, 16);
+        try self.put(0, 1);
+        try self.put(0, 3); // one block type per category
+        try self.put(0, 6); // NPOSTFIX, NDIRECT
+        try self.put(0, 2); // literal context mode
+        try self.put(0, 2); // one literal tree, one distance tree
+        try self.simpleCode(literal, 8);
+        try self.simpleCode(command, 10);
+        try self.simpleCode(distance, 6);
+    }
+};
+
+test "decompress: uncompressed metablock inside the bit reader's read-ahead" {
+    const input = [_]u8{ 0x00, 0x00, 0x10, 'A', 0x03 };
+    var output: [1]u8 = undefined;
+    try decompress(std.testing.allocator, &input, &output);
+    try std.testing.expectEqualStrings("A", &output);
+}
+
+test "decompress: memory stays at one metablock's tables" {
+    const metablock_count = 2000;
+    var stream: TestStream = .{};
+    defer stream.bytes.deinit(std.testing.allocator);
+    try stream.put(0, 1);
+    for (0..metablock_count) |_| try stream.compressedMetablock(1, 'x', 8, 0); // command 8: insert 1
+    try stream.put(3, 2);
+
+    const budget = try std.testing.allocator.alloc(u8, 8 << 20);
+    defer std.testing.allocator.free(budget);
+    var fixed: std.heap.FixedBufferAllocator = .init(budget);
+    var output: [metablock_count]u8 = undefined;
+    try decompress(fixed.allocator(), stream.bytes.items, &output);
+    for (output) |byte| try std.testing.expectEqual('x', byte);
+}
+
+test "decompress: empty dictionary transform past the end of input terminates" {
+    var stream: TestStream = .{};
+    defer stream.bytes.deinit(std.testing.allocator);
+    const history_len = 30000;
+    try stream.put(0, 1);
+    try stream.put(0, 3);
+    try stream.put(history_len - 1, 16);
+    try stream.put(1, 1);
+    try stream.put(0, 3); // byte boundary
+    try stream.bytes.appendNTimes(std.testing.allocator, 'x', history_len);
+    stream.bit_count += history_len * 8;
+    // Command 130: copy 4, explicit distance. Distance symbol 44: 15 extra bits, which read
+    // as zero past the end, selecting kOmitFirst4 on a 4-byte word at this history length.
+    try stream.compressedMetablock(1000, 'x', 130, 44);
+
+    var output: [history_len + 1000]u8 = undefined;
+    try std.testing.expectError(error.Corrupt, decompress(std.testing.allocator, stream.bytes.items, &output));
 }

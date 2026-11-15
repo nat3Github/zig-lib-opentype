@@ -29,7 +29,17 @@ pub const BitReader = struct {
     }
 
     pub fn remainingBytes(self: BitReader) u32 {
-        return self.avail_in + (self.bit_pos >> 3);
+        if (self.overran()) return 0;
+        const buffered = self.bit_pos >> 3;
+        // Refills read ahead, so avail_in wraps while those bytes still sit in `val`.
+        const read_ahead = 0 -% self.avail_in;
+        if (read_ahead <= 64) return buffered -| read_ahead;
+        return self.avail_in + buffered;
+    }
+
+    // More bits consumed than the input and its padding hold: bit_pos wrapped below zero.
+    pub fn overran(self: BitReader) bool {
+        return self.bit_pos > 64;
     }
 
     // Every refill is bounded against `input.len`: a crafted stream that
@@ -37,8 +47,8 @@ pub const BitReader = struct {
     // walk next_in past the padded buffer before decode.zig's metablock
     // budget trips. Once refills stop, bit_pos wraps below zero, refills
     // stay off, and reads see zero bits, which the decoder's corruption
-    // checks reject. avail_in may wrap the same way; decode.zig never uses
-    // it for bounds past that point.
+    // checks reject. avail_in may wrap the same way; remainingBytes accounts
+    // for it.
     inline fn fill(self: *BitReader, comptime bytes: u32, input: []const u8) void {
         if (self.bit_pos > 64 - 8 * bytes or self.next_in + 8 > input.len) return;
         const shift: u6 = @intCast(self.bit_pos);
