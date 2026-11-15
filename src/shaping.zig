@@ -952,7 +952,8 @@ pub fn shapeBidiParagraphWithFallback(
     var font_indices: std.ArrayList(usize) = .empty;
     errdefer font_indices.deinit(allocator);
     try font_indices.ensureTotalCapacityPrecise(allocator, codepoints.len);
-    const buffer = try shapeBidiParagraphImpl(allocator, fonts, codepoints, base_direction, script_tags, language_tags, extra_features, &.{}, &font_indices, item, plans);
+    var buffer = try shapeBidiParagraphImpl(allocator, fonts, codepoints, base_direction, script_tags, language_tags, extra_features, &.{}, &font_indices, item, plans);
+    errdefer buffer.deinit();
     return .{ .buffer = buffer, .font_indices = try font_indices.toOwnedSlice(allocator) };
 }
 
