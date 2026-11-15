@@ -564,9 +564,8 @@ pub const Renderer = struct {
                         self.head.units_per_em,
                         self.ppem,
                         glyph_id,
-                        .{ .normalized_coords = normalized },
+                        .{ .normalized_coords = normalized, .bounds_only = true },
                     )) |bitmap| {
-                        defer bitmap.deinit(scratch_allocator);
                         return colorBounds(bitmap);
                     }
                 }

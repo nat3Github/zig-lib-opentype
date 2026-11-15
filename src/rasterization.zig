@@ -917,6 +917,8 @@ pub const RasterizeColrOptions = struct {
     coverage_contrast: CoverageContrast = .{},
     /// For the Var* paint formats; the outlines vary through `source`.
     normalized_coords: []const f32 = &.{},
+    /// Returns the box with empty pixels, skipping the composite.
+    bounds_only: bool = false,
 };
 
 /// Returns `null` if `glyph_id` isn't a color glyph in this `COLR` table.
@@ -970,6 +972,10 @@ pub fn rasterizeColr(
         return null;
     }
 
+    if (options.bounds_only) {
+        const rect = try common.opsCanvas(walker.ops.items, clip) orelse return .{ .width = 0, .rows = 0, .left = 0, .top = 0, .pixels_row_major = Bitmap8bit.empty.pixels_row_major };
+        return .{ .width = @intCast(rect.right - rect.left), .rows = @intCast(rect.top - rect.bottom), .left = rect.left, .top = rect.top, .pixels_row_major = Bitmap8bit.empty.pixels_row_major };
+    }
     return try common.compositeOpsToCanvas(output_allocator, walker.ops.items, walker.coverage_contrast, clip);
 }
 

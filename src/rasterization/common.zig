@@ -44,6 +44,26 @@ fn allocCanvas(allocator: std.mem.Allocator, width: u32, rows: u32) std.mem.Allo
     return allocator.alloc(u8, @intCast(bytes));
 }
 
+/// The canvas `compositeOpsToCanvas` would allocate, without compositing;
+/// null for no ops and no clip. Fails like the allocation would.
+pub fn opsCanvas(ops: []const DrawOp, clip: ?PixelRect) error{OutOfMemory}!?PixelRect {
+    if (ops.len == 0 and clip == null) return null;
+    const canvas: PixelRect = clip orelse blk: {
+        var rect: PixelRect = .{ .left = std.math.maxInt(i32), .top = std.math.minInt(i32), .right = std.math.minInt(i32), .bottom = std.math.maxInt(i32) };
+        for (ops) |op| {
+            const b = op.bitmap;
+            rect.left = @min(rect.left, b.left);
+            rect.top = @max(rect.top, b.top);
+            rect.right = @max(rect.right, b.left + @as(i32, @intCast(b.width)));
+            rect.bottom = @min(rect.bottom, b.top - @as(i32, @intCast(b.rows)));
+        }
+        break :blk rect;
+    };
+    const bytes = @as(u64, @intCast(canvas.right - canvas.left)) * @as(u64, @intCast(canvas.top - canvas.bottom)) * 4;
+    if (bytes > max_canvas_bytes) return error.OutOfMemory;
+    return canvas;
+}
+
 /// Composites a flat op list (painter's-algorithm order, src-over) into a
 /// single RGBA canvas sized to the union of all layers — shared by
 /// `rasterizeColr`'s top-level result and `renderSubgraph`'s
@@ -56,20 +76,8 @@ pub fn compositeOpsToCanvas(
     clip: ?PixelRect,
 ) RasterizeColrError!BitmapRgba8bit {
     const coverage_lut = coverage_contrast.lut();
-    if (ops.len == 0 and clip == null) {
+    const canvas = try opsCanvas(ops, clip) orelse {
         return .{ .width = 0, .rows = 0, .left = 0, .top = 0, .pixels_row_major = try allocator.alloc(u8, 0) };
-    }
-
-    const canvas: PixelRect = clip orelse blk: {
-        var rect: PixelRect = .{ .left = std.math.maxInt(i32), .top = std.math.minInt(i32), .right = std.math.minInt(i32), .bottom = std.math.maxInt(i32) };
-        for (ops) |op| {
-            const b = op.bitmap;
-            rect.left = @min(rect.left, b.left);
-            rect.top = @max(rect.top, b.top);
-            rect.right = @max(rect.right, b.left + @as(i32, @intCast(b.width)));
-            rect.bottom = @min(rect.bottom, b.top - @as(i32, @intCast(b.rows)));
-        }
-        break :blk rect;
     };
     const union_left = canvas.left;
     const union_top = canvas.top;
