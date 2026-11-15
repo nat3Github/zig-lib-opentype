@@ -1267,7 +1267,7 @@ pub const Table = struct {
                 }
                 const list = body + be32(self.table, body + state_header_len).?;
                 if (!self.array(list, num_lookups, 4)) return false;
-                for (0..num_lookups) |index| {
+                for (0..@intCast(num_lookups)) |index| {
                     if (!self.lookup(list + be32(self.table, list + @as(u64, index) * 4).?)) return false;
                 }
                 return true;
@@ -2041,7 +2041,7 @@ pub const Table = struct {
                     lo = mid + 1;
                 } else {
                     const start_glyph = std.mem.readInt(u32, sub[pos + 8 ..][0..4], .big);
-                    const glyph = if (many_to_one) start_glyph else start_glyph + (codepoint - start_char);
+                    const glyph = if (many_to_one) start_glyph else @as(u64, start_glyph) + (codepoint - start_char);
                     if (glyph > 0xFFFF) return null;
                     return @intCast(glyph);
                 }
@@ -3099,9 +3099,9 @@ pub const Table = struct {
 
             var shared_tuple_bytes: []const u8 = &.{};
             if (shared_tuple_count > 0) {
-                const shared_tuples_len = @as(usize, shared_tuple_count) * axis_count * 2;
-                if (@as(u64, shared_tuples_offset) + shared_tuples_len > data.len) return error.InvalidTableFormat;
-                shared_tuple_bytes = data[shared_tuples_offset..][0..shared_tuples_len];
+                const shared_tuples_len = @as(u64, shared_tuple_count) * axis_count * 2;
+                const pos = offsetWithin(data, shared_tuples_offset, shared_tuples_len) orelse return error.InvalidTableFormat;
+                shared_tuple_bytes = data[pos..][0..@intCast(shared_tuples_len)];
             }
 
             return .{
@@ -3382,11 +3382,12 @@ pub const Table = struct {
             const tuple_count = raw_tuple_count & tuple_count_mask;
             if (4 * @as(u64, tuple_count) > variation_data.len -| head_pos) return error.InvalidTableFormat;
 
-            const axis_bufs = try alloc.alloc(f32, header.axis_count * 3);
+            const axis_count: usize = header.axis_count;
+            const axis_bufs = try alloc.alloc(f32, axis_count * 3);
             defer alloc.free(axis_bufs);
-            const peak_buf = axis_bufs[0..header.axis_count];
-            const im_start_buf = axis_bufs[header.axis_count .. header.axis_count * 2];
-            const im_end_buf = axis_bufs[header.axis_count * 2 .. header.axis_count * 3];
+            const peak_buf = axis_bufs[0..axis_count];
+            const im_start_buf = axis_bufs[axis_count .. axis_count * 2];
+            const im_end_buf = axis_bufs[axis_count * 2 .. axis_count * 3];
             const has_delta = try alloc.alloc(bool, n_points);
             defer alloc.free(has_delta);
 
@@ -4580,15 +4581,13 @@ pub const Table = struct {
         fn findIndexSubtable(data: []const u8, strike: Strike, glyph_id: u16) Font.ParseError!?IndexSubtableHeader {
             var i: u32 = 0;
             while (i < strike.number_of_index_subtables) : (i += 1) {
-                const entry_pos = @as(usize, strike.index_subtable_array_offset) + @as(usize, i) * 8;
-                if (entry_pos + 8 > data.len) return error.UnexpectedEndOfData;
+                const entry_pos = offsetWithin(data, @as(u64, strike.index_subtable_array_offset) + @as(u64, i) * 8, 8) orelse return error.UnexpectedEndOfData;
                 const first_glyph_id = std.mem.readInt(u16, data[entry_pos..][0..2], .big);
                 const last_glyph_id = std.mem.readInt(u16, data[entry_pos + 2 ..][0..2], .big);
                 const additional_offset = std.mem.readInt(u32, data[entry_pos + 4 ..][0..4], .big);
                 if (glyph_id < first_glyph_id or glyph_id > last_glyph_id) continue;
 
-                const subtable_pos = @as(usize, strike.index_subtable_array_offset) + additional_offset;
-                if (subtable_pos + 8 > data.len) return error.UnexpectedEndOfData;
+                const subtable_pos = offsetWithin(data, @as(u64, strike.index_subtable_array_offset) + additional_offset, 8) orelse return error.UnexpectedEndOfData;
                 return .{
                     .index_format = std.mem.readInt(u16, data[subtable_pos..][0..2], .big),
                     .image_format = std.mem.readInt(u16, data[subtable_pos + 2 ..][0..2], .big),
@@ -5343,10 +5342,8 @@ const CffIndex = struct {
         const off1 = try self.readOffset(i);
         const off2 = try self.readOffset(i + 1);
         if (off1 == 0 or off2 < off1) return error.InvalidTableFormat;
-        const start = self.data_start + off1 - 1;
-        const end = self.data_start + off2 - 1;
-        if (end > self.base.len or start > end) return error.InvalidTableFormat;
-        return self.base[start..end];
+        const start = offsetWithin(self.base, @as(u64, self.data_start) + off1 - 1, off2 - off1) orelse return error.InvalidTableFormat;
+        return self.base[start..][0 .. off2 - off1];
     }
 };
 
@@ -5366,8 +5363,7 @@ fn readCffIndex(data: []const u8, pos: usize, count_is_u32: bool) Font.ParseErro
     var index = CffIndex{ .count = count, .off_size = off_size, .offsets_start = offsets_start, .data_start = data_start, .base = data };
     const last_off = try index.readOffset(count);
     if (last_off == 0) return error.InvalidTableFormat;
-    const end_pos = data_start + last_off - 1;
-    if (end_pos > data.len) return error.InvalidTableFormat;
+    const end_pos = offsetWithin(data, @as(u64, data_start) + last_off - 1, 0) orelse return error.InvalidTableFormat;
     return .{ .index = index, .end_pos = end_pos };
 }
 
@@ -5854,20 +5850,21 @@ const CharstringInterp = struct {
         if (self.vsindex >= item_count) return error.InvalidTableFormat;
         try cursor.skip(@as(usize, self.vsindex) * 4);
         const subtable_offset = try cursor.readU32();
-        var sub_cursor = Cursor{ .data = data, .pos = store_start + subtable_offset };
+        var sub_cursor = Cursor{ .data = data, .pos = std.math.add(usize, store_start, subtable_offset) catch return error.UnexpectedEndOfData };
         _ = try sub_cursor.readU16(); // itemCount
         _ = try sub_cursor.readU16(); // wordDeltaCount
         const region_index_count = try sub_cursor.readU16();
         if (region_index_count > self.blend_scalars.len) return error.InvalidTableFormat;
         if (self.coords.len == 0) return region_index_count;
 
-        var list_cursor = Cursor{ .data = data, .pos = store_start + region_list_offset };
+        const region_list = std.math.add(usize, store_start, region_list_offset) catch return error.UnexpectedEndOfData;
+        var list_cursor = Cursor{ .data = data, .pos = region_list };
         const axis_count = try list_cursor.readU16();
         const region_count = try list_cursor.readU16();
         for (self.blend_scalars[0..region_index_count]) |*scalar| {
             const region_index = try sub_cursor.readU16();
             if (region_index >= region_count) return error.InvalidTableFormat;
-            scalar.* = Table.HVAR.regionScalar(data, store_start + region_list_offset, axis_count, region_index, self.coords);
+            scalar.* = Table.HVAR.regionScalar(data, region_list, axis_count, region_index, self.coords);
         }
         return region_index_count;
     }

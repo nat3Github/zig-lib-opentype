@@ -117,7 +117,7 @@ fn unwrapExtension(reader: parsing.Table.Layout.SubtableReader, extension_tag: u
     const lookup_type = try reader.u16At(2);
     if (lookup_type == extension_tag) return null;
     const rel_off = try reader.u32At(4);
-    return .{ .lookup_type = lookup_type, .sub_off = reader.offset + rel_off };
+    return .{ .lookup_type = lookup_type, .sub_off = std.math.add(usize, reader.offset, rel_off) catch return error.UnexpectedEndOfData };
 }
 
 /// The GDEF pieces the lookup-flag skip predicate needs, resolved once per
