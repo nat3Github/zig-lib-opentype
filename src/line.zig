@@ -97,6 +97,7 @@ pub fn drawnStop(stops: []const CaretStop, byte: usize, line_bytes: [2]usize, pa
 /// last byte sits at the paragraph's end edge, so a step past either edge
 /// leaves the line (TextKit).
 pub fn movementStops(arena: std.mem.Allocator, stops: []const CaretStop, line_bytes: [2]usize, paragraph_rtl: bool) []const CaretStop {
+    if (stops.len == 0) return &.{};
     var moves: std.ArrayList(CaretStop) = .empty;
     const edges = paragraphEdges(stops, paragraph_rtl);
     for (stops, 0..) |st, i| {

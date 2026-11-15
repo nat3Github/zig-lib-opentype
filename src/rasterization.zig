@@ -737,7 +737,7 @@ fn sbixBox(
         rows = @intFromFloat(@round(@as(f32, @floatFromInt(rows)) * scale));
         // A tiny strike ppem makes the upscale font-controlled.
         const max_dimension = common.maxBitmapDimension(@floatFromInt(ppem));
-        if (width > max_dimension or rows > max_dimension) return null;
+        if (width > max_dimension or rows > max_dimension or rgbaOverAreaCap(width, rows)) return null;
         origin_offset_x = @intFromFloat(std.math.clamp(@round(@as(f32, @floatFromInt(origin_offset_x)) * scale), std.math.minInt(i16), std.math.maxInt(i16)));
         origin_offset_y = @intFromFloat(std.math.clamp(@round(@as(f32, @floatFromInt(origin_offset_y)) * scale), std.math.minInt(i16), std.math.maxInt(i16)));
     }
@@ -793,6 +793,11 @@ pub fn rasterizeCbdt(
     return .{ .width = box.width, .rows = box.rows, .left = box.left, .top = box.top, .pixels_row_major = decoded.image.pixels };
 }
 
+// RGBA takes four bytes a pixel, so the outline area cap is quartered to keep the same byte bound.
+fn rgbaOverAreaCap(width: u32, rows: u32) bool {
+    return @as(i64, width) * rows > common.max_bitmap_pixels / 4;
+}
+
 // Scales the chosen strike's bitmap box to `ppem`, as `sbixBox` does.
 fn cbdtBox(strike_ppem: u16, ppem: u16, dimensions: parsing.Table.CBLC.Dimensions) ?struct { width: u32, rows: u32, left: i32, top: i32 } {
     if (strike_ppem == ppem or strike_ppem == 0) {
@@ -803,7 +808,7 @@ fn cbdtBox(strike_ppem: u16, ppem: u16, dimensions: parsing.Table.CBLC.Dimension
     const rows: u32 = @intFromFloat(@round(@as(f32, @floatFromInt(dimensions.height)) * scale));
     // A tiny strike ppem makes the upscale font-controlled.
     const max_dimension = common.maxBitmapDimension(@floatFromInt(ppem));
-    if (width > max_dimension or rows > max_dimension) return null;
+    if (width > max_dimension or rows > max_dimension or rgbaOverAreaCap(width, rows)) return null;
     return .{
         .width = width,
         .rows = rows,

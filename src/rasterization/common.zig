@@ -424,7 +424,7 @@ pub fn emboldenOutline(comptime P: type, points: []P, contour_ends: anytype, xst
 /// a point near maxInt(i32)), not something anyone wants drawn.
 pub const max_bitmap_dimension: i64 = 1 << 14;
 /// Plus an area cap, so 16384x16384 can't ask the allocator for 256 MiB.
-const max_bitmap_pixels: i64 = 1 << 26;
+pub const max_bitmap_pixels: i64 = 1 << 26;
 
 /// Grid-fits a control box to pixel bounds in i64 — post-hinting F26Dot6
 /// coords can sit near maxInt(i32), where `+ 63` overflows.

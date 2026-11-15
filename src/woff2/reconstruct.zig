@@ -302,7 +302,9 @@ fn reconstructTables(alloc: Allocator, entries: []const DirEntry, uncompressed: 
         return error.Corrupt; // unknown transform
     }
 
-    return .{ .data = try combined.toOwnedSlice(alloc), .tables = try records.toOwnedSlice(alloc) };
+    const tables = try records.toOwnedSlice(alloc);
+    errdefer alloc.free(tables);
+    return .{ .data = try combined.toOwnedSlice(alloc), .tables = tables };
 }
 
 const Point = struct { x: i32, y: i32, on_curve: bool };
