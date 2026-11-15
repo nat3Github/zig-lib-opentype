@@ -640,7 +640,9 @@ pub fn Cache(comptime FontKey: type) type {
         /// cover, and caches the result under `font_key`.
         ///
         /// `output` may be a frame-scoped arena that resets right after
-        /// the call: it backs the returned line and all scratch.
+        /// the call: it backs the returned line. `scratch` backs the
+        /// shaping buffer, which can grow to hb's max_len before it is
+        /// copied out exact-size, and gets everything back before return.
         /// `state_gpa` backs everything the cache and the caller's font
         /// state keep, and must outlive the call.
         ///
@@ -656,6 +658,7 @@ pub fn Cache(comptime FontKey: type) type {
         pub fn shapeLine(
             self: *Self,
             output: std.mem.Allocator,
+            scratch: std.mem.Allocator,
             state_gpa: std.mem.Allocator,
             provider: anytype,
             font_key: FontKey,
@@ -762,13 +765,23 @@ pub fn Cache(comptime FontKey: type) type {
                 // crosses font boundaries. state_gpa backs the plan cache:
                 // `output` may be a frame arena, and a cached plan has to
                 // outlive the call that built it.
-                const shaped = root.shapeBidiParagraphWithFallback(output, fonts_list.items, decoded.codepoints, base_direction, &.{}, &.{}, style.features, item_cp, .{ .cache = &self.plans, .state_allocator = state_gpa }) catch |err| switch (err) {
+                var shaped = root.shapeBidiParagraphWithFallback(scratch, fonts_list.items, decoded.codepoints, base_direction, &.{}, &.{}, style.features, item_cp, .{ .cache = &self.plans, .state_allocator = state_gpa }) catch |err| switch (err) {
                     error.OutOfMemory => |e| return e,
-                    else => root.BidiFallbackResult{ .buffer = Buffer.init(output), .font_indices = &.{} },
+                    else => root.BidiFallbackResult{ .buffer = Buffer.init(scratch), .font_indices = &.{} },
                 };
-                defer output.free(shaped.font_indices);
+                defer scratch.free(shaped.font_indices);
+                defer shaped.buffer.deinit();
+                const exact_info: std.ArrayList(common.GlyphInfo) = .fromOwnedSlice(try output.dupe(common.GlyphInfo, shaped.buffer.info.items));
+                const exact_pos: std.ArrayList(common.GlyphPosition) = .fromOwnedSlice(output.dupe(common.GlyphPosition, shaped.buffer.pos.items) catch |err| {
+                    output.free(exact_info.items);
+                    return err;
+                });
                 result.deinit();
                 result = shaped.buffer;
+                result.allocator = output;
+                result.info = exact_info;
+                result.pos = exact_pos;
+                result.out_info = .empty;
 
                 // Coalesce consecutive same-font glyphs into segments. One
                 // pass: segments name fonts by index, so nothing here holds
