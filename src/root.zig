@@ -1,5 +1,4 @@
 const std = @import("std");
-const Io = std.Io;
 
 pub const parsing = @import("parsing.zig");
 pub const unicode = @import("unicode.zig");
@@ -8,9 +7,6 @@ pub const shaping = @import("shaping.zig");
 pub const rasterization = @import("rasterization.zig");
 pub const hinting = @import("hinting.zig");
 pub const render = @import("render.zig");
-
-// Flat re-exports of the symbols dvui's Font.zig / TextLayoutWidget.zig use.
-// Keep in sync with those call sites.
 
 pub const Font = parsing.Font;
 pub const Cmap = parsing.Table.cmap;
@@ -52,18 +48,6 @@ pub const selectBestFontMatch = discovery.selectBestMatch;
 pub const FamilyAliases = discovery.Aliases;
 pub const CoverageCache = discovery.CoverageCache;
 
-test {
-    _ = discovery;
-    _ = parsing;
-    _ = unicode;
-    _ = shaping;
-    _ = rasterization;
-    _ = hinting;
-    _ = render;
-    _ = line;
-    _ = line_cache;
-}
-
 pub const LineBreakStrictness = unicode.LineBreakStrictness;
 pub const WordBreakMode = unicode.WordBreakMode;
 pub const WordDictionaries = unicode.WordDictionaries;
@@ -71,6 +55,37 @@ pub const WordDictionaries = unicode.WordDictionaries;
 // UTF-8-byte-offset wrappers over `unicode.LineBreakIterator`, which only
 // speaks codepoint indices. `scratch` backs the codepoint buffer the
 // iterator needs; freed before returning, never retained.
+
+/// Last break opportunity at or before `limit_byte` (for soft-wrapping a
+/// line that overflowed the available width back to a word boundary).
+pub fn lastLineBreakOpportunity(scratch: std.mem.Allocator, txt: []const u8, limit_byte: usize, strictness: LineBreakStrictness, word_break: WordBreakMode, word_dictionaries: WordDictionaries) ?usize {
+    var best: ?usize = null;
+    eachLineBreakOpportunity(scratch, txt, limit_byte, strictness, word_break, word_dictionaries, &best, struct {
+        fn f(b: *?usize, off: usize) bool {
+            b.* = off;
+            return false;
+        }
+    }.f);
+    return best;
+}
+
+/// First break opportunity strictly after `after_byte`, or null. Used by
+/// `overflow-wrap: normal` to let an over-long word run to its next natural
+/// break instead of char-breaking it.
+pub fn nextLineBreakOpportunity(scratch: std.mem.Allocator, txt: []const u8, after_byte: usize, strictness: LineBreakStrictness, word_break: WordBreakMode, word_dictionaries: WordDictionaries) ?usize {
+    const Ctx = struct { after: usize, found: ?usize = null };
+    var ctx: Ctx = .{ .after = after_byte };
+    eachLineBreakOpportunity(scratch, txt, txt.len, strictness, word_break, word_dictionaries, &ctx, struct {
+        fn f(c: *Ctx, off: usize) bool {
+            if (off > c.after) {
+                c.found = off;
+                return true;
+            }
+            return false;
+        }
+    }.f);
+    return ctx.found;
+}
 
 fn eachLineBreakOpportunity(
     scratch: std.mem.Allocator,
@@ -110,37 +125,6 @@ fn eachLineBreakOpportunity(
         if (b.opportunity == .prohibited or b.index == 0 or b.index >= codepoints.items.len) continue;
         if (each(context, byte_offsets.items[b.index])) return;
     }
-}
-
-/// Last break opportunity at or before `limit_byte` (for soft-wrapping a
-/// line that overflowed the available width back to a word boundary).
-pub fn lastLineBreakOpportunity(scratch: std.mem.Allocator, txt: []const u8, limit_byte: usize, strictness: LineBreakStrictness, word_break: WordBreakMode, word_dictionaries: WordDictionaries) ?usize {
-    var best: ?usize = null;
-    eachLineBreakOpportunity(scratch, txt, limit_byte, strictness, word_break, word_dictionaries, &best, struct {
-        fn f(b: *?usize, off: usize) bool {
-            b.* = off;
-            return false;
-        }
-    }.f);
-    return best;
-}
-
-/// First break opportunity strictly after `after_byte`, or null. Used by
-/// `overflow-wrap: normal` to let an over-long word run to its next natural
-/// break instead of char-breaking it.
-pub fn nextLineBreakOpportunity(scratch: std.mem.Allocator, txt: []const u8, after_byte: usize, strictness: LineBreakStrictness, word_break: WordBreakMode, word_dictionaries: WordDictionaries) ?usize {
-    const Ctx = struct { after: usize, found: ?usize = null };
-    var ctx: Ctx = .{ .after = after_byte };
-    eachLineBreakOpportunity(scratch, txt, txt.len, strictness, word_break, word_dictionaries, &ctx, struct {
-        fn f(c: *Ctx, off: usize) bool {
-            if (off > c.after) {
-                c.found = off;
-                return true;
-            }
-            return false;
-        }
-    }.f);
-    return ctx.found;
 }
 
 /// UAX #14 mandatory break (BK/CR/LF/NL classes): LF, VT, FF, CR, CRLF, NEL, LS, PS.
@@ -197,4 +181,16 @@ pub fn trailingHardBreakLen(text: []const u8) usize {
     if (!isMandatoryBreakClass(unicode.LineBreakClass.of(cp))) return 0;
     if (cp == '\n' and i > 0 and text[i - 1] == '\r') return cplen + 1;
     return cplen;
+}
+
+test {
+    _ = discovery;
+    _ = parsing;
+    _ = unicode;
+    _ = shaping;
+    _ = rasterization;
+    _ = hinting;
+    _ = render;
+    _ = line;
+    _ = line_cache;
 }
