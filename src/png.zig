@@ -17,6 +17,7 @@ pub const DecodeError = error{
     InvalidSignature,
     TruncatedChunk,
     MissingIhdr,
+    DuplicateIhdr,
     UnsupportedColorType,
     UnsupportedBitDepth,
     UnsupportedInterlace,
@@ -164,6 +165,8 @@ pub fn decode(scratch_allocator: std.mem.Allocator, allocator: std.mem.Allocator
         if (crc_hasher.final() != expected_crc) return error.ChecksumMismatch;
 
         if (std.mem.eql(u8, chunk_type, "IHDR")) {
+            // `dimensions` reads the first IHDR, so a second one would change the size it reported.
+            if (seen_ihdr) return error.DuplicateIhdr;
             const ihdr = try parseIhdr(chunk_data);
             width = ihdr.width;
             height = ihdr.height;
