@@ -132,8 +132,8 @@ pub fn dimensions(data: []const u8) DecodeError!struct { width: u32, height: u32
     return error.MissingIhdr;
 }
 
-/// `scratch_allocator` backs temp buffers (compressed IDAT bytes,
-/// decompressed rows, pre-filter output) freed before this returns;
+/// `scratch_allocator` backs temp buffers (compressed IDAT bytes, inflated
+/// rows, unfiltered in place) freed before this returns;
 /// `allocator` backs the returned `Image.pixels`, owned by the caller.
 pub fn decode(scratch_allocator: std.mem.Allocator, allocator: std.mem.Allocator, data: []const u8) DecodeError!Image {
     if (data.len < 8 or !std.mem.eql(u8, data[0..8], &png_signature)) return error.InvalidSignature;
@@ -189,76 +189,80 @@ pub fn decode(scratch_allocator: std.mem.Allocator, allocator: std.mem.Allocator
     if (!seen_ihdr) return error.MissingIhdr;
     if (color_type == .indexed and plte_data.len == 0) return error.MissingPalette;
     const channels = channelsFor(color_type);
-
-    var in_reader: std.Io.Reader = .fixed(idat.items);
-    var decompress_buffer: [std.compress.flate.max_window_len]u8 = undefined;
-    var decompress: std.compress.flate.Decompress = .init(&in_reader, .zlib, &decompress_buffer);
-    var raw: std.Io.Writer.Allocating = .init(scratch_allocator);
-    defer raw.deinit();
-    _ = decompress.reader.streamRemaining(&raw.writer) catch return error.ZlibError;
-
     const bits_per_pixel = @as(usize, bit_depth) * channels;
     const bpp = @max(1, (bits_per_pixel + 7) / 8);
     const stride = (@as(usize, width) * bits_per_pixel + 7) / 8;
-    const expected_raw_len = (stride + 1) * height;
-    if (raw.written().len < expected_raw_len) return error.ZlibError;
+    std.debug.assert(stride >= bpp);
 
-    const unfiltered = scratch_allocator.alloc(u8, stride * height) catch return error.OutOfMemory;
-    defer scratch_allocator.free(unfiltered);
+    // Sized by IHDR (capped by max_dimension), so a zlib bomb in IDAT can't grow it; extra data is ignored like libpng.
+    const raw = scratch_allocator.alloc(u8, (stride + 1) * height) catch return error.OutOfMemory;
+    defer scratch_allocator.free(raw);
+    var in_reader: std.Io.Reader = .fixed(idat.items);
+    var decompress_buffer: [std.compress.flate.max_window_len]u8 = undefined;
+    var decompress: std.compress.flate.Decompress = .init(&in_reader, .zlib, &decompress_buffer);
+    decompress.reader.readSliceAll(raw) catch return error.ZlibError;
 
-    var src_pos: usize = 0;
-    var row: usize = 0;
-    while (row < height) : (row += 1) {
-        const filter_type = raw.written()[src_pos];
-        src_pos += 1;
-        const filtered_row = raw.written()[src_pos..][0..stride];
-        src_pos += stride;
-        const out_row = unfiltered[row * stride ..][0..stride];
-        const prior_row: ?[]const u8 = if (row == 0) null else unfiltered[(row - 1) * stride ..][0..stride];
-
-        var x: usize = 0;
-        while (x < stride) : (x += 1) {
-            const raw_byte = filtered_row[x];
-            const a: u8 = if (x >= bpp) out_row[x - bpp] else 0;
-            const b: u8 = if (prior_row) |p| p[x] else 0;
-            const c: u8 = if (prior_row != null and x >= bpp) prior_row.?[x - bpp] else 0;
-            out_row[x] = switch (filter_type) {
-                0 => raw_byte,
-                1 => raw_byte +% a,
-                2 => raw_byte +% b,
-                3 => raw_byte +% @as(u8, @intCast((@as(u16, a) + @as(u16, b)) / 2)),
-                4 => raw_byte +% paeth(a, b, c),
-                else => return error.InvalidFilterType,
-            };
-        }
+    var previous_row: ?[]const u8 = null;
+    for (0..height) |row| {
+        const line = raw[row * (stride + 1) ..][0 .. stride + 1];
+        try unfilterRow(line[0], line[1..], previous_row, bpp);
+        previous_row = line[1..];
     }
 
     const pixels = allocator.alloc(u8, @as(usize, width) * height * 4) catch return error.OutOfMemory;
     errdefer allocator.free(pixels);
 
-    var py: usize = 0;
-    while (py < height) : (py += 1) {
-        const pixel_row = unfiltered[py * stride ..][0..stride];
-        var x: usize = 0;
-        while (x < width) : (x += 1) {
-            const dst = pixels[(py * @as(usize, width) + x) * 4 ..][0..4];
-            if (color_type == .indexed) {
+    for (0..height) |row| {
+        const pixel_row = raw[row * (stride + 1) + 1 ..][0..stride];
+        const out_row = pixels[row * @as(usize, width) * 4 ..][0 .. @as(usize, width) * 4];
+        switch (color_type) {
+            .truecolor_alpha => @memcpy(out_row, pixel_row),
+            .truecolor => for (0..width) |x| {
+                out_row[x * 4 ..][0..4].* = .{ pixel_row[x * 3], pixel_row[x * 3 + 1], pixel_row[x * 3 + 2], 255 };
+            },
+            .grayscale => for (0..width) |x| {
+                const gray = pixel_row[x];
+                out_row[x * 4 ..][0..4].* = .{ gray, gray, gray, 255 };
+            },
+            .grayscale_alpha => for (0..width) |x| {
+                const gray = pixel_row[x * 2];
+                out_row[x * 4 ..][0..4].* = .{ gray, gray, gray, pixel_row[x * 2 + 1] };
+            },
+            .indexed => for (0..width) |x| {
                 const index = if (bit_depth == 8) pixel_row[x] else packedSampleAt(pixel_row, x, bit_depth);
-                dst.* = try paletteColor(plte_data, trns_data, index);
-                continue;
-            }
-            const src = pixel_row[x * channels ..];
-            switch (color_type) {
-                .grayscale => dst.* = .{ src[0], src[0], src[0], 255 },
-                .grayscale_alpha => dst.* = .{ src[0], src[0], src[0], src[1] },
-                .truecolor => dst.* = .{ src[0], src[1], src[2], 255 },
-                .truecolor_alpha => dst.* = .{ src[0], src[1], src[2], src[3] },
-                .indexed => unreachable,
-            }
+                out_row[x * 4 ..][0..4].* = try paletteColor(plte_data, trns_data, index);
+            },
         }
     }
 
     return .{ .width = width, .height = height, .pixels = pixels };
+}
+
+/// Reverses one row's PNG filter in place; `previous` is the already unfiltered row above.
+fn unfilterRow(filter_type: u8, current: []u8, previous: ?[]const u8, bpp: usize) DecodeError!void {
+    switch (filter_type) {
+        0 => {},
+        1 => for (bpp..current.len) |x| {
+            current[x] +%= current[x - bpp];
+        },
+        2 => if (previous) |above| for (current, above) |*byte, above_byte| {
+            byte.* +%= above_byte;
+        },
+        3 => if (previous) |above| {
+            for (0..bpp) |x| current[x] +%= above[x] / 2;
+            for (bpp..current.len) |x| current[x] +%= @intCast((@as(u16, current[x - bpp]) + above[x]) / 2);
+        } else for (bpp..current.len) |x| {
+            current[x] +%= current[x - bpp] / 2;
+        },
+        // Paeth with a zero left/upper-left column picks the byte above; with no row above it picks the left byte.
+        4 => if (previous) |above| {
+            for (0..bpp) |x| current[x] +%= above[x];
+            for (bpp..current.len) |x| current[x] +%= paeth(current[x - bpp], above[x], above[x - bpp]);
+        } else for (bpp..current.len) |x| {
+            current[x] +%= current[x - bpp];
+        },
+        else => return error.InvalidFilterType,
+    }
 }
 
 fn paeth(a: u8, b: u8, c: u8) u8 {

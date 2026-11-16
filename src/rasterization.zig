@@ -620,9 +620,17 @@ pub const SbixFallbackOutline = struct {
     units_per_em: u16,
 };
 
-/// Bilinear-resamples an RGBA8 image to `new_width`x`new_height`, allocated
-/// with `alloc` (the caller frees `src` and owns the result).
-fn resizeImageBilinear(alloc: Allocator, src: parsing.png.Image, new_width: u32, new_height: u32) Allocator.Error!parsing.png.Image {
+const RgbaVector = @Vector(4, f32);
+
+fn premultipliedPixel(pixel: *const [4]u8) RgbaVector {
+    const channels: RgbaVector = @floatFromInt(@as(@Vector(4, u8), pixel.*));
+    return channels * RgbaVector{ channels[3], channels[3], channels[3], 1 };
+}
+
+/// Bilinear-resamples a straight-alpha RGBA8 image to `new_width`x`new_height`, allocated
+/// with `alloc` (the caller frees `src` and owns the result). Interpolates premultiplied
+/// like Skia, so the color of transparent pixels doesn't bleed into edges.
+pub fn resizeImageBilinear(alloc: Allocator, src: parsing.png.Image, new_width: u32, new_height: u32) Allocator.Error!parsing.png.Image {
     if (new_width == 0 or new_height == 0 or src.width == 0 or src.height == 0) {
         return .{ .width = 0, .height = 0, .pixels = try alloc.alloc(u8, 0) };
     }
@@ -648,11 +656,14 @@ fn resizeImageBilinear(alloc: Allocator, src: parsing.png.Image, new_width: u32,
         };
     }
 
+    const zero: RgbaVector = @splat(0);
+    const one: RgbaVector = @splat(1);
+    const max: RgbaVector = @splat(255);
     var dy: u32 = 0;
     while (dy < new_height) : (dy += 1) {
         const sy_f = (@as(f32, @floatFromInt(dy)) + 0.5) * src_h_f / dst_h_f - 0.5;
         const sy0f = @floor(sy_f);
-        const wy = sy_f - sy0f;
+        const wy: RgbaVector = @splat(sy_f - sy0f);
         const sy0: usize = @intCast(std.math.clamp(@as(i32, @intFromFloat(sy0f)), 0, src_h_max));
         const sy1: usize = @intCast(std.math.clamp(@as(i32, @intFromFloat(sy0f)) + 1, 0, src_h_max));
         const row0 = src.pixels[sy0 * src.width * 4 ..];
@@ -660,17 +671,14 @@ fn resizeImageBilinear(alloc: Allocator, src: parsing.png.Image, new_width: u32,
         const out_row = pixels[@as(usize, dy) * new_width * 4 ..];
 
         for (columns, 0..) |column, dx| {
-            const wx = column.wx;
-            const p00 = row0[column.x0 * 4 ..][0..4];
-            const p10 = row0[column.x1 * 4 ..][0..4];
-            const p01 = row1[column.x0 * 4 ..][0..4];
-            const p11 = row1[column.x1 * 4 ..][0..4];
-            const out = out_row[dx * 4 ..][0..4];
-            inline for (0..4) |c| {
-                const top_v = @as(f32, @floatFromInt(p00[c])) * (1 - wx) + @as(f32, @floatFromInt(p10[c])) * wx;
-                const bot_v = @as(f32, @floatFromInt(p01[c])) * (1 - wx) + @as(f32, @floatFromInt(p11[c])) * wx;
-                out[c] = @intFromFloat(std.math.clamp(@round(top_v * (1 - wy) + bot_v * wy), 0, 255));
-            }
+            const wx: RgbaVector = @splat(column.wx);
+            const top = premultipliedPixel(row0[column.x0 * 4 ..][0..4]) * (one - wx) + premultipliedPixel(row0[column.x1 * 4 ..][0..4]) * wx;
+            const bottom = premultipliedPixel(row1[column.x0 * 4 ..][0..4]) * (one - wx) + premultipliedPixel(row1[column.x1 * 4 ..][0..4]) * wx;
+            const mixed = top * (one - wy) + bottom * wy;
+            const alpha = mixed[3];
+            const straight = if (alpha > 0) mixed / RgbaVector{ alpha, alpha, alpha, 1 } else zero;
+            const rounded = @round(@min(@max(straight, zero), max));
+            out_row[dx * 4 ..][0..4].* = @as(@Vector(4, u8), @intFromFloat(rounded));
         }
     }
     return .{ .width = new_width, .height = new_height, .pixels = pixels };
