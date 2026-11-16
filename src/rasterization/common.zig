@@ -19,6 +19,7 @@ const Rgba = rasterization.Rgba;
 const CoverageMaskFillSource = rasterization.CoverageMaskFillSource;
 const GradientPoint = rasterization.GradientPoint;
 const GradientGeometry = rasterization.GradientGeometry;
+const Affine = @import("colr.zig").Affine;
 
 pub const pixel_bits: u5 = 8;
 pub const one_pixel: i32 = 1 << pixel_bits;
@@ -98,24 +99,39 @@ pub fn compositeOpsToCanvas(
         const row_end: usize = @intCast(@min(b.rows, b.top - canvas.bottom));
         const dst_x0: isize = b.left - union_left;
         const dst_y0: isize = union_top - b.top;
+        var lut: [gradient_lut_size]ColorSample = undefined;
+        const sampler: ?GradientSampler = switch (op.paint) {
+            .gradient => |g| GradientSampler.init(g.geometry, g.extend, g.stops, (row_end -| row_start) * (col_end -| col_start), &lut) orelse continue,
+            else => null,
+        };
+        const inverse = if (op.paint == .gradient) op.paint.gradient.inverse else Affine{};
+        const step_x: f32 = @floatCast(inverse.xx);
+        const step_y: f32 = @floatCast(inverse.yx);
         var row: usize = row_start;
         while (row < row_end) : (row += 1) {
+            // Pixel-center device coords, matching `rasterizeGlyfAffine`/
+            // `rasterizeCffAffine`'s bitmap convention (row 0 = top,
+            // `b.top` is the y-max pixel boundary, `b.left` the x-min one).
+            const row_local = inverse.apply(
+                @as(f64, @floatFromInt(b.left + @as(i32, @intCast(col_start)))) + 0.5,
+                @as(f64, @floatFromInt(b.top - @as(i32, @intCast(row)))) - 0.5,
+            );
+            var gx: f32 = @floatCast(row_local.x);
+            var gy: f32 = @floatCast(row_local.y);
             var col: usize = col_start;
-            while (col < col_end) : (col += 1) {
+            while (col < col_end) : ({
+                col += 1;
+                gx += step_x;
+                gy += step_y;
+            }) {
                 const coverage = coverage_lut[b.pixels_row_major[row * b.width + col]];
                 if (coverage == 0) continue;
 
                 const sample: ?ColorSample = switch (op.paint) {
                     .solid => |s| .{ .color = s.color, .alpha = s.alpha },
-                    .gradient => |g| blk: {
-                        // Pixel-center device coords, matching `rasterizeGlyfAffine`/
-                        // `rasterizeCffAffine`'s bitmap convention (row 0 = top,
-                        // `b.top` is the y-max pixel boundary, `b.left` the x-min one).
-                        const device_x = @as(f64, @floatFromInt(b.left + @as(i32, @intCast(col)))) + 0.5;
-                        const device_y = @as(f64, @floatFromInt(b.top - @as(i32, @intCast(row)))) - 0.5;
-                        const local = g.inverse.apply(device_x, device_y);
-                        const t = gradientT(g.geometry, local.x, local.y) orelse break :blk null;
-                        break :blk resolveColorLine(g.stops, g.extend, t);
+                    .gradient => blk: {
+                        const s = &sampler.?;
+                        break :blk s.colorAt(s.shape.t(gx, gy) orelse break :blk null);
                     },
                     .image => |im| blk: {
                         const px = (row * b.width + col) * 4;
@@ -646,31 +662,14 @@ fn translateBox(p: *IPoint, x_min_px: i32, y_min_px: i32) void {
     p.y -= 64 * y_min_px;
 }
 
-/// `COLR` spec, "Extend" modes (pad/repeat/reflect), applied over stops
-/// sorted by `offset` ascending (the COLR walker sorts them, as hb does).
-/// Past either end the outermost stop wins, so coincident end stops
-/// resolve like cairo's pad.
 const ColorSample = struct { color: Rgba, alpha: f32 };
 
-fn resolveColorLine(stops: []const GradientStop, extend: u8, t_in: f64) ColorSample {
-    // Degenerate geometry yields a non-finite t.
-    if (stops.len == 1 or !std.math.isFinite(t_in)) return .{ .color = stops[0].color, .alpha = stops[0].alpha };
-
-    const first = stops[0];
+/// Color line at `t` within `[first.offset, last.offset]`, stops sorted by
+/// `offset` ascending (the COLR walker sorts them, as hb does). Past the
+/// last stop it wins, so coincident end stops resolve like cairo's pad.
+inline fn colorLineAt(stops: []const GradientStop, t: f64) ColorSample {
     const last = stops[stops.len - 1];
-    const lo = first.offset;
-    const hi = last.offset;
-    if (hi <= lo) return if (t_in < lo) .{ .color = first.color, .alpha = first.alpha } else .{ .color = last.color, .alpha = last.alpha };
-    const span = hi - lo;
-    const t = switch (extend) {
-        1 => lo + @mod(t_in - lo, span), // repeat
-        2 => blk: { // reflect
-            const m = @mod(t_in - lo, 2.0 * span);
-            break :blk if (m <= span) lo + m else lo + (2.0 * span - m);
-        },
-        else => std.math.clamp(t_in, lo, hi), // pad (also the fallback for an invalid extend value)
-    };
-    if (t >= hi) return .{ .color = last.color, .alpha = last.alpha };
+    if (t >= last.offset) return .{ .color = last.color, .alpha = last.alpha };
 
     var i: usize = 1;
     while (stops[i].offset < t) : (i += 1) {}
@@ -696,7 +695,7 @@ fn resolveColorLine(stops: []const GradientStop, extend: u8, t_in: f64) ColorSam
     };
 }
 
-/// Same pad(0)/repeat(1)/reflect(2) family as `resolveColorLine`'s extend
+/// Same pad(0)/repeat(1)/reflect(2) family as `GradientSampler.colorAt`'s extend
 /// handling, but over a `[0, size)` pixel-index range instead of a
 /// `[lo, hi]` stop-offset range. Nearest-neighbor sampling only (NOTE:
 /// no bilinear — add if tiled-pattern aliasing at small ppem shows up).
@@ -790,85 +789,174 @@ fn decomposeContour(raster: *Rasterizer, points: []const ScaledPoint) Rasterizer
     }
 }
 
-/// `COLR` spec, "Linear gradients": color-line offset 0 aligns to `p0`,
-/// offset 1.0 aligns to the projection of `p1` onto the line through `p0`
-/// perpendicular to `p0`-`p2` (`p2` only ever matters via that
-/// perpendicular direction — "neither the magnitude ... nor the
-/// direction ... has significance").
-fn linearGradientT(p0: GradientPoint, p1: GradientPoint, p2: GradientPoint, x: f64, y: f64) ?f64 {
-    const d1 = GradientPoint{ .x = p1.x - p0.x, .y = p1.y - p0.y };
-    const d2 = GradientPoint{ .x = p2.x - p0.x, .y = p2.y - p0.y };
-    if ((d1.x == 0 and d1.y == 0) or (d2.x == 0 and d2.y == 0)) return null; // p1 or p2 == p0: ill-formed
-    const cross = d1.x * d2.y - d1.y * d2.x;
-    if (@abs(cross) < 1e-9) return null; // p0p2 parallel to p0p1: ill-formed
+const gradient_lut_size = 256;
+// hb-raster's GRADIENT_LUT_MIN_PIXELS: smaller ops evaluate the color line per pixel.
+const gradient_lut_min_pixels = 64 * 64;
 
-    const perp = GradientPoint{ .x = -d2.y, .y = d2.x };
-    const perp_len2 = perp.x * perp.x + perp.y * perp.y;
-    const comp = (d1.x * perp.x + d1.y * perp.y) / perp_len2;
-    const d3 = GradientPoint{ .x = perp.x * comp, .y = perp.y * comp };
-    const denom = d3.x * d3.x + d3.y * d3.y;
-    if (denom == 0) return null;
+/// hb-raster's gradient fill (hb_raster_paint_{linear,radial,sweep}_gradient):
+/// geometry reduced once per op, t in f32 at incrementally stepped local
+/// coordinates, colors from a table over the stop range on large ops.
+const GradientSampler = struct {
+    shape: Shape,
+    stops: []const GradientStop,
+    extend: u8,
+    lo: f32,
+    span: f32,
+    inv_span: f32,
+    lut: ?*const [gradient_lut_size]ColorSample,
 
-    return ((x - p0.x) * d3.x + (y - p0.y) * d3.y) / denom;
-}
-
-/// `COLR` spec, "Radial gradients": the two circles sweep a cone in
-/// (x, y, r) as omega goes from 0 to 1; for a given pixel, the visible
-/// color is the one at the omega nearest +infinity with r(omega) >= 0
-/// (later omegas paint over earlier ones per the spec's algorithm).
-fn radialGradientT(c0: GradientPoint, r0: f64, c1: GradientPoint, r1: f64, x: f64, y: f64) ?f64 {
-    const dcx = c1.x - c0.x;
-    const dcy = c1.y - c0.y;
-    const dr = r1 - r0;
-    if (dcx == 0 and dcy == 0 and dr == 0) return null; // identical circles: paint nothing
-
-    const pcx = x - c0.x;
-    const pcy = y - c0.y;
-    const a = dcx * dcx + dcy * dcy - dr * dr;
-    const b = -2.0 * (pcx * dcx + pcy * dcy + r0 * dr);
-    const c = pcx * pcx + pcy * pcy - r0 * r0;
-
-    if (@abs(a) < 1e-9) {
-        if (@abs(b) < 1e-9) return null;
-        const t = -c / b;
-        return if (r0 + t * dr >= 0) t else null;
+    /// `null` when the geometry is ill-formed and the op paints nothing.
+    fn init(geometry: GradientGeometry, extend: u8, stops: []const GradientStop, pixel_count: usize, lut: *[gradient_lut_size]ColorSample) ?GradientSampler {
+        std.debug.assert(stops.len > 0);
+        const shape = Shape.init(geometry) orelse return null;
+        const lo = stops[0].offset;
+        const hi = stops[stops.len - 1].offset;
+        var sampler: GradientSampler = .{
+            .shape = shape,
+            .stops = stops,
+            .extend = extend,
+            .lo = @floatCast(lo),
+            .span = @floatCast(hi - lo),
+            .inv_span = if (hi > lo) @floatCast(1.0 / (hi - lo)) else 0,
+            .lut = null,
+        };
+        if (stops.len > 1 and hi > lo and pixel_count >= gradient_lut_min_pixels) {
+            for (lut, 0..) |*entry, i| {
+                const u = @as(f64, @floatFromInt(i)) / (gradient_lut_size - 1);
+                entry.* = colorLineAt(stops, lo + u * (hi - lo));
+            }
+            sampler.lut = lut;
+        }
+        return sampler;
     }
 
-    const disc = b * b - 4.0 * a * c;
-    if (disc < 0) return null;
-    const sq = @sqrt(disc);
-    const t1 = (-b + sq) / (2.0 * a);
-    const t2 = (-b - sq) / (2.0 * a);
-    const hi = @max(t1, t2);
-    const lo = @min(t1, t2);
-    if (r0 + hi * dr >= 0) return hi;
-    if (r0 + lo * dr >= 0) return lo;
-    return null;
-}
+    /// `COLR` spec, "Extend" modes, as hb's normalize_gradient_t over the
+    /// stop range; an invalid extend value pads.
+    fn colorAt(self: *const GradientSampler, t: f32) ColorSample {
+        const first = self.stops[0];
+        const last = self.stops[self.stops.len - 1];
+        // Degenerate geometry yields a non-finite t.
+        if (!std.math.isFinite(t)) return .{ .color = first.color, .alpha = first.alpha };
+        if (self.inv_span == 0) return if (t < self.lo) .{ .color = first.color, .alpha = first.alpha } else .{ .color = last.color, .alpha = last.alpha };
+        var u = (t - self.lo) * self.inv_span;
+        if (!std.math.isFinite(u)) u = 0;
+        u = switch (self.extend) {
+            1 => u - @floor(u),
+            2 => blk: {
+                const m = @abs(u) - 2 * @floor(@abs(u) / 2);
+                break :blk if (m > 1) 2 - m else m;
+            },
+            else => u,
+        };
+        u = std.math.clamp(u, 0, 1);
+        if (self.lut) |lut| return lut[@intFromFloat(u * (gradient_lut_size - 1) + 0.5)];
+        return colorLineAt(self.stops, @as(f64, self.lo) + @as(f64, u) * self.span);
+    }
 
-/// `COLR` spec, "Sweep gradients": counter-clockwise degrees from the
-/// positive x-axis, offset 0 aligned to `start_deg` and offset 1 to
-/// `end_deg`. Real-valued `t` outside `[0, 1]` (the common case, since
-/// the physical angle wraps every 360 degrees) is handled generically by
-/// `resolveColorLine`'s extend-mode logic, same as linear/radial.
-fn sweepGradientT(center: GradientPoint, start_deg: f64, end_deg: f64, x: f64, y: f64) ?f64 {
-    if (start_deg == end_deg) return null;
-    const dx = x - center.x;
-    const dy = y - center.y;
-    if (dx == 0 and dy == 0) return 0.5; // angle undefined at the exact center
+    const Shape = union(enum) {
+        linear: struct { x0: f32, y0: f32, dx: f32, dy: f32 },
+        radial: struct { x0: f32, y0: f32, r0: f32, dx: f32, dy: f32, dr: f32, a: f32 },
+        sweep: struct { cx: f32, cy: f32, start: f32, inv_range: f32 },
 
-    var deg = std.math.radiansToDegrees(std.math.atan2(dy, dx));
-    if (deg < 0) deg += 360.0;
-    return (deg - start_deg) / (end_deg - start_deg);
-}
+        fn init(geometry: GradientGeometry) ?Shape {
+            return switch (geometry) {
+                .linear => |g| fromLinear(g.p0, g.p1, g.p2),
+                .radial => |g| fromRadial(g.c0, g.r0, g.c1, g.r1),
+                .sweep => |g| fromSweep(g.center, g.start_deg, g.end_deg),
+            };
+        }
 
-pub fn gradientT(geometry: GradientGeometry, x: f64, y: f64) ?f64 {
-    return switch (geometry) {
-        .linear => |g| linearGradientT(g.p0, g.p1, g.p2, x, y),
-        .radial => |g| radialGradientT(g.c0, g.r0, g.c1, g.r1, x, y),
-        .sweep => |g| sweepGradientT(g.center, g.start_deg, g.end_deg, x, y),
+        /// `COLR` spec, "Linear gradients": color-line offset 0 aligns to `p0`,
+        /// offset 1.0 aligns to the projection of `p1` onto the line through `p0`
+        /// perpendicular to `p0`-`p2` (`p2` only ever matters via that
+        /// perpendicular direction — "neither the magnitude ... nor the
+        /// direction ... has significance").
+        fn fromLinear(p0: GradientPoint, p1: GradientPoint, p2: GradientPoint) ?Shape {
+            const d1 = GradientPoint{ .x = p1.x - p0.x, .y = p1.y - p0.y };
+            const d2 = GradientPoint{ .x = p2.x - p0.x, .y = p2.y - p0.y };
+            if ((d1.x == 0 and d1.y == 0) or (d2.x == 0 and d2.y == 0)) return null; // p1 or p2 == p0: ill-formed
+            const cross = d1.x * d2.y - d1.y * d2.x;
+            if (@abs(cross) < 1e-9) return null; // p0p2 parallel to p0p1: ill-formed
+
+            const perp = GradientPoint{ .x = -d2.y, .y = d2.x };
+            const perp_len2 = perp.x * perp.x + perp.y * perp.y;
+            const comp = (d1.x * perp.x + d1.y * perp.y) / perp_len2;
+            const d3 = GradientPoint{ .x = perp.x * comp, .y = perp.y * comp };
+            const denom = d3.x * d3.x + d3.y * d3.y;
+            if (denom == 0) return null;
+            return .{ .linear = .{ .x0 = @floatCast(p0.x), .y0 = @floatCast(p0.y), .dx = @floatCast(d3.x / denom), .dy = @floatCast(d3.y / denom) } };
+        }
+
+        /// `COLR` spec, "Radial gradients": the two circles sweep a cone in
+        /// (x, y, r) as omega goes from 0 to 1; for a given pixel, the visible
+        /// color is the one at the omega nearest +infinity with r(omega) >= 0
+        /// (later omegas paint over earlier ones per the spec's algorithm).
+        fn fromRadial(c0: GradientPoint, r0: f64, c1: GradientPoint, r1: f64) ?Shape {
+            const dx = c1.x - c0.x;
+            const dy = c1.y - c0.y;
+            const dr = r1 - r0;
+            if (dx == 0 and dy == 0 and dr == 0) return null; // identical circles: paint nothing
+            return .{ .radial = .{
+                .x0 = @floatCast(c0.x),
+                .y0 = @floatCast(c0.y),
+                .r0 = @floatCast(r0),
+                .dx = @floatCast(dx),
+                .dy = @floatCast(dy),
+                .dr = @floatCast(dr),
+                .a = @floatCast(dx * dx + dy * dy - dr * dr),
+            } };
+        }
+
+        /// `COLR` spec, "Sweep gradients": counter-clockwise from the positive
+        /// x-axis, offset 0 aligned to `start_deg` and offset 1 to `end_deg`.
+        /// `t` outside `[0, 1]` (the physical angle wraps every turn) goes
+        /// through the extend mode like linear/radial.
+        fn fromSweep(center: GradientPoint, start_deg: f64, end_deg: f64) ?Shape {
+            if (start_deg == end_deg) return null;
+            return .{ .sweep = .{
+                .cx = @floatCast(center.x),
+                .cy = @floatCast(center.y),
+                .start = @floatCast(std.math.degreesToRadians(start_deg)),
+                .inv_range = @floatCast(1.0 / std.math.degreesToRadians(end_deg - start_deg)),
+            } };
+        }
+
+        fn t(self: Shape, x: f32, y: f32) ?f32 {
+            switch (self) {
+                .linear => |g| return (x - g.x0) * g.dx + (y - g.y0) * g.dy,
+                .radial => |g| {
+                    const px = x - g.x0;
+                    const py = y - g.y0;
+                    const b = -2.0 * (px * g.dx + py * g.dy + g.r0 * g.dr);
+                    const c = px * px + py * py - g.r0 * g.r0;
+                    if (@abs(g.a) < 1e-9) {
+                        if (@abs(b) < 1e-9) return null;
+                        const root = -c / b;
+                        return if (g.r0 + root * g.dr >= 0) root else null;
+                    }
+                    const disc = b * b - 4.0 * g.a * c;
+                    if (disc < 0) return null;
+                    const sq = @sqrt(disc);
+                    const t1 = (-b + sq) / (2.0 * g.a);
+                    const t2 = (-b - sq) / (2.0 * g.a);
+                    const hi = @max(t1, t2);
+                    const lo = @min(t1, t2);
+                    if (g.r0 + hi * g.dr >= 0) return hi;
+                    if (g.r0 + lo * g.dr >= 0) return lo;
+                    return null;
+                },
+                .sweep => |g| {
+                    const dx = x - g.cx;
+                    const dy = y - g.cy;
+                    if (dx == 0 and dy == 0) return 0.5; // angle undefined at the exact center
+                    var angle = std.math.atan2(dy, dx);
+                    if (angle < 0) angle += 2.0 * std.math.pi;
+                    return (angle - g.start) * g.inv_range;
+                },
+            }
+        }
     };
-}
+};
 
 pub fn srcOver(dst: Rgba, src_rgb: Rgba, src_alpha: f32) Rgba {
     // Exact shortcuts of the general formula below: the mix reduces to the
