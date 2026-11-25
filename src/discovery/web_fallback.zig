@@ -53,6 +53,14 @@ pub const Tables = struct {
     pub const Error = error{ InvalidFontSet, OutOfMemory };
 
     pub fn decode(state_gpa: Allocator, set: FontSet) Error!Tables {
+        // Font and component indices are u16; `no_parent` stays a sentinel.
+        if (set.fonts.len > no_parent) return error.InvalidFontSet;
+        for (set.fonts, 0..) |font, index| {
+            if (font.monolithic_parent == no_parent) continue;
+            // One level of slicing only; a self-parent would also append a list to itself.
+            if (font.monolithic_parent >= set.fonts.len or font.monolithic_parent == index) return error.InvalidFontSet;
+        }
+
         var component_starts: std.ArrayList(u32) = .empty;
         errdefer component_starts.deinit(state_gpa);
         var component_fonts: std.ArrayList(u16) = .empty;
@@ -81,6 +89,7 @@ pub const Tables = struct {
         }
         try component_starts.append(state_gpa, @intCast(component_fonts.items.len));
         const component_count = component_starts.items.len - 1;
+        if (component_count > std.math.maxInt(u16)) return error.InvalidFontSet;
 
         var range_ends: std.ArrayList(u32) = .empty;
         errdefer range_ends.deinit(state_gpa);
@@ -138,6 +147,7 @@ pub const Tables = struct {
     }
 
     pub fn componentOf(self: Tables, codepoint: u21) u16 {
+        std.debug.assert(codepoint <= max_codepoint);
         var start: usize = 0;
         var end: usize = self.range_ends.len;
         while (start != end) {
@@ -266,6 +276,7 @@ pub const Service = struct {
     /// Highest-priority registered font covering `codepoint`, if any.
     pub fn registeredFontFor(self: *const Service, codepoint: u21) ?u16 {
         const tables = self.tables orelse return null;
+        if (codepoint > max_codepoint) return null;
         var best: ?u16 = null;
         for (tables.fontsOf(tables.componentOf(codepoint))) |font| {
             const candidate = if (self.font_states[font] == .registered) font else if (self.parentOf(font)) |parent|
@@ -281,6 +292,7 @@ pub const Service = struct {
     /// already queued, already covered, or known unsupported.
     pub fn addMissingCodepoint(self: *Service, state_gpa: Allocator, codepoint: u21) Tables.Error!void {
         const tables = try self.ensureTables(state_gpa);
+        if (codepoint > max_codepoint) return;
         if (self.unsupported.contains(codepoint) or self.unprocessed.contains(codepoint)) return;
         for (tables.fontsOf(tables.componentOf(codepoint))) |font| {
             if (self.isRegistered(font)) return;
