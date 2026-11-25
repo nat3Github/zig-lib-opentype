@@ -1775,10 +1775,8 @@ pub const Table = struct {
                 4 => coverageRangesFormat4(sub, alloc),
                 6 => coverageRangesTrimmed(sub, alloc, false),
                 10 => coverageRangesTrimmed(sub, alloc, true),
-                // Format 13 shares format 12's header and group layout; only
-                // the glyph a group resolves to differs, which coverage
-                // ranges do not record.
-                12, 13 => coverageRangesFormat12(sub, alloc),
+                12 => coverageRangesSegmented(sub, alloc, false),
+                13 => coverageRangesSegmented(sub, alloc, true),
                 else => &.{},
             };
         }
@@ -1899,16 +1897,31 @@ pub const Table = struct {
             return ranges.toOwnedSlice(alloc);
         }
 
+        /// Appends `codepoint`, extending the last range when contiguous.
+        fn appendCovered(ranges: *std.ArrayList(Range), alloc: Allocator, codepoint: u21) Allocator.Error!void {
+            if (ranges.items.len > 0 and ranges.items[ranges.items.len - 1].end + 1 == codepoint) {
+                ranges.items[ranges.items.len - 1].end = codepoint;
+            } else {
+                try ranges.append(alloc, .{ .start = codepoint, .end = codepoint });
+            }
+        }
+
+        /// hb's CmapSubtableFormat4 `collect_unicodes`: a codepoint whose
+        /// glyph is 0 is a hole in its segment, not coverage.
         fn coverageRangesFormat4(sub: []const u8, alloc: Allocator) Allocator.Error![]Range {
             if (sub.len < 14) return &.{};
             const seg_count_x2 = std.mem.readInt(u16, sub[6..][0..2], .big);
             const seg_count = seg_count_x2 / 2;
             const end_codes_start: usize = 14;
             const start_codes_start = end_codes_start + @as(usize, seg_count_x2) + 2;
-            if (start_codes_start + @as(usize, seg_count_x2) > sub.len) return &.{};
+            const id_delta_start = start_codes_start + seg_count_x2;
+            const id_range_offset_start = id_delta_start + seg_count_x2;
+            if (id_range_offset_start + @as(usize, seg_count_x2) > sub.len) return &.{};
 
             var ranges: std.ArrayList(Range) = .empty;
             errdefer ranges.deinit(alloc);
+            // Overlapping segments would otherwise revisit codepoints: at most 0x10000 visits in all.
+            var first_unvisited: u21 = 0;
             var i: usize = 0;
             while (i < seg_count) : (i += 1) {
                 const end_code = std.mem.readInt(u16, sub[end_codes_start + i * 2 ..][0..2], .big);
@@ -1917,33 +1930,64 @@ pub const Table = struct {
                 // well-formed font has no real coverage there.
                 if (start_code > end_code) continue;
                 if (start_code == 0xFFFF and end_code == 0xFFFF) continue;
-                try ranges.append(alloc, .{ .start = start_code, .end = end_code });
+                if (end_code < first_unvisited) continue;
+                const id_delta = std.mem.readInt(u16, sub[id_delta_start + i * 2 ..][0..2], .big);
+                const id_range_offset = std.mem.readInt(u16, sub[id_range_offset_start + i * 2 ..][0..2], .big);
+                var codepoint: u21 = @max(start_code, first_unvisited);
+                first_unvisited = @as(u21, end_code) + 1;
+                while (codepoint <= end_code) : (codepoint += 1) {
+                    if (id_range_offset == 0) {
+                        if (@as(u16, @truncate(codepoint +% id_delta)) == 0) continue;
+                    } else {
+                        const glyph_pos = id_range_offset_start + i * 2 + id_range_offset + (@as(usize, codepoint) - start_code) * 2;
+                        if (glyph_pos + 2 > sub.len) break;
+                        if (std.mem.readInt(u16, sub[glyph_pos..][0..2], .big) == 0) continue;
+                    }
+                    try appendCovered(&ranges, alloc, codepoint);
+                }
             }
             return ranges.toOwnedSlice(alloc);
         }
 
         fn coverageRangesTrimmed(sub: []const u8, alloc: Allocator, wide: bool) Allocator.Error![]Range {
             const t = trimmedHeader(sub, wide) orelse return &.{};
-            if (t.count == 0) return &.{};
-            const last = @min(@as(u64, t.first) + t.count - 1, 0x10FFFF);
-            if (t.first > last) return &.{};
-            return alloc.dupe(Range, &.{.{ .start = @intCast(t.first), .end = @intCast(last) }});
+            var ranges: std.ArrayList(Range) = .empty;
+            errdefer ranges.deinit(alloc);
+            var index: u32 = 0;
+            while (index < t.count) : (index += 1) {
+                const codepoint = @as(u64, t.first) + index;
+                const pos = t.glyphs + @as(usize, index) * 2;
+                if (codepoint > 0x10FFFF or pos + 2 > sub.len) break;
+                if (std.mem.readInt(u16, sub[pos..][0..2], .big) == 0) continue;
+                try appendCovered(&ranges, alloc, @intCast(codepoint));
+            }
+            return ranges.toOwnedSlice(alloc);
         }
 
-        fn coverageRangesFormat12(sub: []const u8, alloc: Allocator) Allocator.Error![]Range {
+        /// hb's CmapSubtableLongSegmented `collect_unicodes`: a group mapping
+        /// to glyph 0 drops its first codepoint (format 12) or the whole
+        /// group (format 13).
+        fn coverageRangesSegmented(sub: []const u8, alloc: Allocator, many_to_one: bool) Allocator.Error![]Range {
             if (sub.len < 16) return &.{};
             const declared_groups = std.mem.readInt(u32, sub[12..][0..4], .big);
             const usable_groups = @min(declared_groups, (sub.len - 16) / 12);
 
-            const ranges = try alloc.alloc(Range, usable_groups);
+            var ranges: std.ArrayList(Range) = .empty;
+            errdefer ranges.deinit(alloc);
+            try ranges.ensureTotalCapacity(alloc, usable_groups);
             var i: usize = 0;
             while (i < usable_groups) : (i += 1) {
                 const pos = 16 + i * 12;
-                const start_char = std.mem.readInt(u32, sub[pos..][0..4], .big);
-                const end_char = std.mem.readInt(u32, sub[pos + 4 ..][0..4], .big);
-                ranges[i] = .{ .start = @intCast(@min(start_char, 0x10FFFF)), .end = @intCast(@min(end_char, 0x10FFFF)) };
+                var start_char = std.mem.readInt(u32, sub[pos..][0..4], .big);
+                const end_char = @min(std.mem.readInt(u32, sub[pos + 4 ..][0..4], .big), 0x10FFFF);
+                if (std.mem.readInt(u32, sub[pos + 8 ..][0..4], .big) == 0) {
+                    if (many_to_one) continue;
+                    start_char +|= 1;
+                }
+                if (start_char > end_char) continue;
+                ranges.appendAssumeCapacity(.{ .start = @intCast(start_char), .end = @intCast(end_char) });
             }
-            return ranges;
+            return ranges.toOwnedSlice(alloc);
         }
 
         fn lookupFormat0(sub: []const u8, codepoint: u21) ?u16 {
