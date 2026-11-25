@@ -111,6 +111,10 @@ pub fn build(b: *std.Build) void {
         mod.link_libc = true;
     }
 
+    // libfontconfig needs the system dynamic loader: std.DynLib without libc
+    // only maps self-contained ELF objects and cannot load it or its deps.
+    if (enable_fontconfig) mod.link_libc = true;
+
     // Fontconfig dlopens libfontconfig at runtime (src/discovery/fontconfig.zig)
     // and Android just parses a file on disk — neither has a build-time link
     // dependency, so `enable_fontconfig`/`enable_android` only gate whether

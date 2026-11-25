@@ -46,6 +46,7 @@ const FcFontSet = extern struct {
 
 const FcResult = c_int;
 const FcResultMatch: FcResult = 0;
+const FcResultNoId: FcResult = 3;
 
 const FcMatchKind = c_int;
 const FcMatchPattern: FcMatchKind = 0;
@@ -95,6 +96,8 @@ const Lib = struct {
     FcCharSetCreate: *const fn () callconv(.c) ?*FcCharSet,
     FcCharSetDestroy: *const fn (*FcCharSet) callconv(.c) void,
     FcCharSetAddChar: *const fn (*FcCharSet, FcChar32) callconv(.c) FcBool,
+    FcCharSetHasChar: *const fn (*const FcCharSet, FcChar32) callconv(.c) FcBool,
+    FcPatternGetCharSet: *const fn (*FcPattern, [*:0]const u8, c_int, *?*FcCharSet) callconv(.c) FcResult,
     FcPatternAddCharSet: *const fn (*FcPattern, [*:0]const u8, *const FcCharSet) callconv(.c) FcBool,
     FcPatternAddString: *const fn (*FcPattern, [*:0]const u8, [*:0]const FcChar8) callconv(.c) FcBool,
     FcFontMatch: *const fn (?*FcConfig, *FcPattern, *FcResult) callconv(.c) ?*FcPattern,
@@ -292,6 +295,8 @@ pub const Fontconfig = struct {
         const matched = self.lib.FcFontMatch(self.config, pattern, &result) orelse return discovery.SelectionError.NotFound;
         defer self.lib.FcPatternDestroy(matched);
         if (result != FcResultMatch) return discovery.SelectionError.NotFound;
+        // FcFontMatch returns its best candidate even when nothing covers the codepoint.
+        if (!self.containsCharacter(matched, codepoint)) return discovery.SelectionError.NotFound;
 
         const path = self.getString(matched, FC_FILE) orelse return discovery.SelectionError.NotFound;
         if (path.len > path_storage.len) return discovery.SelectionError.NotFound;
@@ -320,6 +325,18 @@ pub const Fontconfig = struct {
         const first = font_set.fonts[0] orelse return discovery.SelectionError.NotFound;
         const family = self.getString(first, FC_FAMILY) orelse return discovery.SelectionError.NotFound;
         return std.fmt.bufPrint(name_buf, "{s}", .{family}) catch discovery.SelectionError.NotFound;
+    }
+
+    /// Skia's `FontContainsCharacter` (SkFontMgr_fontconfig.cpp).
+    fn containsCharacter(self: *const Fontconfig, pattern: *FcPattern, codepoint: u21) bool {
+        var id: c_int = 0;
+        while (true) : (id += 1) {
+            var charset: ?*FcCharSet = null;
+            const result = self.lib.FcPatternGetCharSet(pattern, FC_CHARSET, id, &charset);
+            if (result == FcResultNoId) return false;
+            if (result != FcResultMatch) continue;
+            if (self.lib.FcCharSetHasChar(charset orelse continue, codepoint) != 0) return true;
+        }
     }
 
     fn getString(self: *const Fontconfig, pattern: *FcPattern, object: [*:0]const u8) ?[]const u8 {
