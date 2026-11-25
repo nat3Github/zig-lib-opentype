@@ -1438,6 +1438,12 @@ pub const Table = struct {
             return findImpl(data, 6, buf) catch null;
         }
 
+        /// ASCII string `name_id` (Mac Roman or Windows Unicode BMP record),
+        /// e.g. an `fvar` instance's PostScript name.
+        pub fn asciiString(data: []const u8, name_id: u16, buf: []u8) ?[]const u8 {
+            return findImpl(data, name_id, buf) catch null;
+        }
+
         /// Human-readable family name (nameID 16 "typographic family" if
         /// present, else nameID 1) -- for UI display only, e.g. showing which
         /// system font a dynamic fallback resolved to.
@@ -3800,6 +3806,33 @@ pub const Table = struct {
 
         fn fixedToF32(v: i32) f32 {
             return @as(f32, @floatFromInt(v)) / 65536.0;
+        }
+
+        /// Name IDs of the named instances' PostScript names, in instance
+        /// order, cut to `out.len`; instances without one are skipped.
+        pub fn instancePostscriptNameIds(data: []const u8, out: []u16) []u16 {
+            if (data.len < 16) return out[0..0];
+            const axes_array_offset = std.mem.readInt(u16, data[4..][0..2], .big);
+            const axis_count = std.mem.readInt(u16, data[8..][0..2], .big);
+            const axis_size = std.mem.readInt(u16, data[10..][0..2], .big);
+            const instance_count = std.mem.readInt(u16, data[12..][0..2], .big);
+            const instance_size = std.mem.readInt(u16, data[14..][0..2], .big);
+            const name_id_offset = @as(u64, axis_count) * 4 + 4;
+            if (instance_size < name_id_offset + 2) return out[0..0];
+
+            var count: usize = 0;
+            var pos = @as(u64, axes_array_offset) + @as(u64, axis_count) * axis_size;
+            for (0..instance_count) |_| {
+                if (count == out.len or pos + instance_size > data.len) break;
+                const name_id = std.mem.readInt(u16, data[@intCast(pos + name_id_offset)..][0..2], .big);
+                // 0xFFFF and the reserved 1..255 mean "no PostScript name".
+                if (name_id > 255 and name_id != 0xFFFF) {
+                    out[count] = name_id;
+                    count += 1;
+                }
+                pos += instance_size;
+            }
+            return out[0..count];
         }
 
         // OpenType "default normalization": map a user-space axis value to

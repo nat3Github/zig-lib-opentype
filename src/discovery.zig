@@ -37,9 +37,12 @@ test {
 }
 
 /// Index of the face in collection `file` whose `name` table PostScript
-/// name (nameID 6) equals `postscript_name`; 0 for a non-collection, no
-/// match, or any read/parse failure. Reads only the ttcf header, each
-/// face's table directory, and each `name` table, never the whole file.
+/// name (nameID 6) equals `postscript_name`, else the first face with an
+/// `fvar` named instance of that name (CoreText names a variable face by
+/// its instance, e.g. "PingFangSC-Regular" for the face "PingFangSC-Medium");
+/// 0 for a non-collection, no match, or any read/parse failure. Reads only
+/// the ttcf header, each face's table directory, `name` and `fvar`, never
+/// the whole file.
 pub fn collectionFaceIndexByPostscriptName(io: std.Io, file: std.Io.File, postscript_name: []const u8, allocator: std.mem.Allocator) u32 {
     var header: [parsing.Collection.max_header_size]u8 = undefined;
     const header_len = file.readPositionalAll(io, &header, 0) catch return 0;
@@ -48,16 +51,33 @@ pub fn collectionFaceIndexByPostscriptName(io: std.Io, file: std.Io.File, postsc
 
     var directory: [parsing.Font.max_directory_size]u8 = undefined;
     var name_buf: [256]u8 = undefined;
+    var instance_match: ?u32 = null;
     for (offsets, 0..) |offset, index| {
         const directory_len = file.readPositionalAll(io, &directory, offset) catch continue;
         const record = parsing.Font.findTableInDirectory(directory[0..directory_len], .{ 'n', 'a', 'm', 'e' }) orelse continue;
         const name_table = allocator.alloc(u8, @min(record.length, parsing.Table.name.max_addressable_size)) catch return 0;
         defer allocator.free(name_table);
         const name_len = file.readPositionalAll(io, name_table, record.offset) catch continue;
-        const candidate = parsing.Table.name.postscriptName(name_table[0..name_len], &name_buf) orelse continue;
-        if (std.mem.eql(u8, candidate, postscript_name)) return @intCast(index);
+        if (parsing.Table.name.postscriptName(name_table[0..name_len], &name_buf)) |candidate| {
+            if (std.mem.eql(u8, candidate, postscript_name)) return @intCast(index);
+        }
+        if (instance_match == null and instanceNamed(io, file, directory[0..directory_len], name_table[0..name_len], postscript_name)) instance_match = @intCast(index);
     }
-    return 0;
+    return instance_match orelse 0;
+}
+
+fn instanceNamed(io: std.Io, file: std.Io.File, directory: []const u8, name_table: []const u8, postscript_name: []const u8) bool {
+    const record = parsing.Font.findTableInDirectory(directory, .{ 'f', 'v', 'a', 'r' }) orelse return false;
+    // Header plus a few dozen instance records; later instances are dropped.
+    var fvar_buf: [4096]u8 = undefined;
+    const fvar_len = file.readPositionalAll(io, fvar_buf[0..@min(record.length, fvar_buf.len)], record.offset) catch return false;
+    var name_ids_buf: [64]u16 = undefined;
+    var name_buf: [256]u8 = undefined;
+    for (parsing.Table.fvar.instancePostscriptNameIds(fvar_buf[0..fvar_len], &name_ids_buf)) |name_id| {
+        const candidate = parsing.Table.name.asciiString(name_table, name_id, &name_buf) orelse continue;
+        if (std.mem.eql(u8, candidate, postscript_name)) return true;
+    }
+    return false;
 }
 
 // NOTE: ported from vendor/font-kit (src/properties.rs, src/handle.rs,
