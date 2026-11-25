@@ -186,10 +186,14 @@ pub const SelectionError = error{NotFound};
 /// and narrows it with three `retain` passes.
 pub fn findBestMatch(candidates: []const Properties, query: Properties, index_buf: []usize) SelectionError!usize {
     std.debug.assert(index_buf.len >= candidates.len);
-    if (candidates.len == 0) return SelectionError.NotFound;
-
-    var set_len = candidates.len;
-    for (0..candidates.len) |i| index_buf[i] = i;
+    // A NaN value never compares equal, so `retain` would empty the set mid-way.
+    var set_len: usize = 0;
+    for (candidates, 0..) |candidate, i| {
+        if (std.math.isNan(candidate.weight.value) or std.math.isNan(candidate.stretch.value)) continue;
+        index_buf[set_len] = i;
+        set_len += 1;
+    }
+    if (set_len == 0) return SelectionError.NotFound;
 
     const matching_stretch = findClosestStretch(candidates, index_buf[0..set_len], query.stretch);
     set_len = retain(candidates, index_buf[0..set_len], .stretch, matching_stretch);
@@ -214,6 +218,8 @@ fn nearestValue(candidate: Properties, comptime axis: Axis, query: f32) f32 {
         .weight => .{ candidate.weight.value, candidate.weight_range },
     };
     const r = range orelse return value;
+    // Ranges come from the font's fvar via the OS; an inverted or NaN one is treated as static.
+    if (!(r.min <= r.max)) return value;
     return std.math.clamp(query, r.min, r.max);
 }
 
@@ -284,7 +290,7 @@ fn closestBy(
     direction: ClosestDirection,
 ) ?@TypeOf(query) {
     var best: ?@TypeOf(query) = null;
-    var best_delta: f32 = std.math.floatMax(f32);
+    var best_delta: f32 = std.math.inf(f32);
     for (set) |index| {
         const candidate_value: @TypeOf(query) = .{ .value = nearestValue(candidates[index], field, query.value) };
         const in_direction = switch (direction) {
@@ -294,7 +300,7 @@ fn closestBy(
         };
         if (!in_direction) continue;
         const delta = @abs(candidate_value.value - query.value);
-        if (delta < best_delta) {
+        if (best == null or delta < best_delta) {
             best_delta = delta;
             best = candidate_value;
         }

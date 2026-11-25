@@ -161,7 +161,7 @@ const FileCoverage = struct {
 /// (fonts.xml lists zh-Hans before ja/ko, so document order alone would give
 /// Japanese text Chinese glyph shapes). Other scripts ignore `language`:
 /// fonts.xml's per-script families are tagged `und-*`, not by language.
-fn fallbackFromXml(
+pub fn fallbackFromXml(
     data: []const u8,
     codepoint: u21,
     language: ?[]const u8,
@@ -216,7 +216,7 @@ fn walkFallbackFamilies(
             @memcpy(path[0..fonts_dir.len], fonts_dir);
             @memcpy(path[fonts_dir.len..], filename);
 
-            const font_index: u32 = @intFromFloat(parseFloat(attrValue(font.attrs, "index")) orelse 0.0);
+            const font_index = parseIndex(attrValue(font.attrs, "index"));
             if (coverage.covers(path, font_index, codepoint))
                 return .{ .path = .{ .path = path, .font_index = font_index } };
         }
@@ -275,7 +275,7 @@ pub fn availableFamiliesFromXml(
 /// Core XML-scanning logic, split out from `selectFamilyByName` so it's
 /// testable against an in-memory fonts.xml without needing to run on a real
 /// Android device (see the `test`s below).
-fn selectFamilyFromXml(
+pub fn selectFamilyFromXml(
     data: []const u8,
     family_name: []const u8,
     handle_buf: []discovery.Handle,
@@ -316,9 +316,7 @@ fn selectFamilyFromXml(
                 .italic
             else
                 .normal;
-            const index = parseFloat(attrValue(font.attrs, "index")) orelse 0.0;
-
-            handle_buf[count] = .{ .path = .{ .path = path, .font_index = @intFromFloat(index) } };
+            handle_buf[count] = .{ .path = .{ .path = path, .font_index = parseIndex(attrValue(font.attrs, "index")) } };
             properties_buf[count] = .{ .style = style, .weight = .{ .value = weight } };
             readPinnedAxes(font.body, &properties_buf[count]);
             count += 1;
@@ -395,6 +393,10 @@ fn attrValue(attrs: []const u8, attr_name: []const u8) ?[]const u8 {
     const start = idx + needle.len;
     const end = std.mem.indexOfScalarPos(u8, attrs, start, '"') orelse return null;
     return attrs[start..end];
+}
+
+fn parseIndex(text: ?[]const u8) u32 {
+    return std.fmt.parseInt(u32, text orelse return 0, 10) catch 0;
 }
 
 fn parseFloat(text: ?[]const u8) ?f32 {
