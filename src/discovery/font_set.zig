@@ -139,8 +139,9 @@ faces: std.ArrayList(Face) = .empty,
 /// Family registered for each codepoint OS fallback was asked about; null
 /// when the OS had nothing.
 dynamic_fallback: std.AutoHashMapUnmanaged(u21, ?Name) = .empty,
-/// BCP 47 tag picking Chinese, Japanese or Korean Han shapes in fallback.
-fallback_language: ?[]const u8 = null,
+/// Passed to every OS discovery call; change through `setOptions` once
+/// fallback has run.
+options: system.Options = .{},
 web: if (web_fallback_enabled) ?WebFallback else void = if (web_fallback_enabled) null else {},
 
 pub fn deinit(self: *FontSet, gpa: std.mem.Allocator, io: std.Io) void {
@@ -197,7 +198,7 @@ pub const Resolved = struct {
 /// with `props` so the next lookup finds it. Null when neither has one.
 pub fn resolve(self: *FontSet, gpa: std.mem.Allocator, io: std.Io, family: []const u8, props: discovery.Properties) std.mem.Allocator.Error!?Resolved {
     if (self.find(io, family, props)) |match| return .{ .face = match.face.*, .how = if (match.exact) .exact else .closest };
-    const found = system.findFace(gpa, io, family, props) orelse return null;
+    const found = system.findFace(gpa, io, family, props, self.options) orelse return null;
     var face = Face.fromSystem(gpa, name(family), props, found);
     self.faces.append(gpa, face) catch |err| {
         face.deinit(io);
@@ -216,16 +217,21 @@ pub fn fallbackFamily(self: *FontSet, gpa: std.mem.Allocator, io: std.Io, codepo
     return found;
 }
 
-/// Switches the Han shapes fallback picks (a BCP 47 tag, null for the OS
-/// locale) and forgets earlier picks so they resolve again.
-pub fn setFallbackLanguage(self: *FontSet, language: ?[]const u8) void {
-    self.fallback_language = language;
+/// `system.availableFamilies` under this set's `options`.
+pub fn availableFamilies(self: *const FontSet, names_buf: [][]const u8, name_storage: []u8, gpa: std.mem.Allocator, max_name_len: usize) []const []const u8 {
+    return system.availableFamilies(names_buf, name_storage, gpa, max_name_len, self.options);
+}
+
+/// Switches `options` and forgets earlier fallback picks so they resolve
+/// again. Families `resolve` already registered keep their face.
+pub fn setOptions(self: *FontSet, options: system.Options) void {
+    self.options = options;
     self.dynamic_fallback.clearRetainingCapacity();
 }
 
 fn loadFallback(self: *FontSet, gpa: std.mem.Allocator, io: std.Io, codepoint: u21) ?Name {
     var path_storage: [4096]u8 = undefined;
-    const face_path = system.fallbackFacePath(gpa, codepoint, self.fallback_language, &path_storage) orelse return null;
+    const face_path = system.fallbackFacePath(gpa, codepoint, self.options, &path_storage) orelse return null;
 
     var hasher = std.hash.Wyhash.init(0);
     hasher.update(face_path.path);
@@ -310,7 +316,7 @@ pub fn processWebFallback(self: *FontSet, gpa: std.mem.Allocator, scratch: std.m
     if (!web_fallback_enabled) return;
     const service = if (self.web) |*s| s else return;
     if (!service.needs_process) return;
-    service.language = self.fallback_language;
+    service.language = self.options.language;
     var fonts: std.ArrayList(u16) = .empty;
     defer fonts.deinit(scratch);
     service.process(gpa, scratch, &fonts) catch return;

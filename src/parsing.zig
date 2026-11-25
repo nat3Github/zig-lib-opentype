@@ -153,16 +153,19 @@ pub const Font = struct {
         return file.readPositionalAll(io, out, directory_start);
     }
 
-    /// Whether face `face_index` has an outline table this codebase can
-    /// rasterize, answered from the face's table directory alone -- no table
-    /// bytes, no parse. Font discovery uses it to drop a candidate whose
-    /// glyphs are in a format we can't draw (Apple's `hvgl`-only UI faces)
-    /// before anything reads the file proper.
-    pub fn faceHasOutlineTable(io: std.Io, file: std.Io.File, face_index: u32) !bool {
+    /// Tables at least one of which every face `render.Renderer` can draw
+    /// has; `hvgl` counts only where libhvf is (`rasterization.hvgl`).
+    pub const drawable_glyph_tags = [_]Tag{ .{ 'g', 'l', 'y', 'f' }, .{ 'C', 'F', 'F', ' ' }, .{ 'C', 'F', 'F', '2' }, .{ 's', 'b', 'i', 'x' }, .{ 'C', 'B', 'D', 'T' }, .{ 'C', 'O', 'L', 'R' } };
+
+    /// Whether face `face_index` has any of `tags`, answered from the face's
+    /// table directory alone -- no table bytes, no parse. Font discovery uses
+    /// it to drop a candidate whose glyphs are in a format we can't draw
+    /// (`bdat`-only bitmap faces, `hvgl` without libhvf) before anything
+    /// reads the file proper.
+    pub fn faceHasAnyTable(io: std.Io, file: std.Io.File, face_index: u32, tags: []const Tag) !bool {
         var directory: [max_directory_size]u8 = undefined;
         const directory_len = try readFaceDirectory(io, file, face_index, &directory);
-        const outline_tags = [_]Tag{ .{ 'g', 'l', 'y', 'f' }, .{ 'C', 'F', 'F', ' ' }, .{ 'C', 'F', 'F', '2' } };
-        for (outline_tags) |tag| {
+        for (tags) |tag| {
             if (findTableInDirectory(directory[0..directory_len], tag) != null) return true;
         }
         return false;

@@ -2,6 +2,7 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const parsing = @import("parsing.zig");
+const rasterization = @import("rasterization.zig");
 
 /// Platform font-discovery backends, each compiled in only when its build
 /// option is on (see build.zig) — a link-time dependency like CoreText or
@@ -34,6 +35,28 @@ test {
     _ = directwrite;
     _ = system;
     _ = FontSet;
+}
+
+/// Whether face `face_index` of `file` has glyphs `render.Renderer` can
+/// draw: a table from `parsing.Font.drawable_glyph_tags`, or `hvgl` when
+/// `allow_apple_hvgl` and libhvf is present. Reads the table directory only.
+pub fn faceIsDrawable(io: std.Io, file: std.Io.File, face_index: u32, allow_apple_hvgl: bool) bool {
+    const hvgl_tags = parsing.Font.drawable_glyph_tags ++ [_]parsing.Font.Tag{.{ 'h', 'v', 'g', 'l' }};
+    const tags: []const parsing.Font.Tag = if (allow_apple_hvgl and rasterization.hvgl.available()) &hvgl_tags else &parsing.Font.drawable_glyph_tags;
+    return parsing.Font.faceHasAnyTable(io, file, face_index, tags) catch false;
+}
+
+/// `faceIsDrawable` for every face of `file` when they agree, else null.
+pub fn facesDrawable(io: std.Io, file: std.Io.File, allow_apple_hvgl: bool) ?bool {
+    var header: [parsing.Collection.max_header_size]u8 = undefined;
+    const header_len = file.readPositionalAll(io, &header, 0) catch return false;
+    var offsets_buf: [parsing.Collection.max_faces]u32 = undefined;
+    const face_count = if (parsing.Collection.faceOffsets(header[0..header_len], &offsets_buf)) |offsets| offsets.len else 1;
+    const first = faceIsDrawable(io, file, 0, allow_apple_hvgl);
+    for (1..face_count) |index| {
+        if (faceIsDrawable(io, file, @intCast(index), allow_apple_hvgl) != first) return null;
+    }
+    return first;
 }
 
 /// Index of the face in collection `file` whose `name` table PostScript

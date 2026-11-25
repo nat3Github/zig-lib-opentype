@@ -51,12 +51,28 @@ pub fn openFace(gpa: std.mem.Allocator, io: std.Io, face_path: FacePath) ?Face {
     return .{ .bytes = mm.memory, .memory_map = mm, .collection_index = face_path.font_index, .path = path };
 }
 
+/// Knobs every discovery call honors where the backend supports them.
+pub const Options = struct {
+    /// BCP 47 tag picking Chinese, Japanese or Korean Han shapes in
+    /// fallback; null for the OS locale.
+    language: ?[]const u8 = null,
+    /// Find, list and fall back to Apple `hvgl` faces (PingFang's system UI
+    /// faces) where libhvf can draw them; off treats them as undrawable.
+    allow_apple_hvgl: bool = true,
+
+    fn apply(options: Options, backend: anytype) void {
+        if (@hasField(@TypeOf(backend.*), "language")) backend.language = options.language;
+        if (@hasField(@TypeOf(backend.*), "allow_apple_hvgl")) backend.allow_apple_hvgl = options.allow_apple_hvgl;
+    }
+};
+
 /// Best installed face of `family` for `properties` (CSS font matching).
-pub fn findFace(gpa: std.mem.Allocator, io: std.Io, family: []const u8, properties: discovery.Properties) ?Face {
+pub fn findFace(gpa: std.mem.Allocator, io: std.Io, family: []const u8, properties: discovery.Properties, options: Options) ?Face {
     const SysBackend = Backend orelse return null;
 
     var backend = SysBackend.init() catch return null;
     defer backend.deinit();
+    options.apply(&backend);
 
     var handle_buf: [16]discovery.Handle = undefined;
     var properties_buf: [16]discovery.Properties = undefined;
@@ -83,15 +99,14 @@ pub fn findFace(gpa: std.mem.Allocator, io: std.Io, family: []const u8, properti
 }
 
 /// The OS's pick of a face covering `codepoint`, without loading it.
-/// `language` (a BCP 47 tag) picks between Chinese, Japanese and Korean Han
-/// shapes where the backend supports it. The path lives in `path_storage`.
-pub fn fallbackFacePath(gpa: std.mem.Allocator, codepoint: u21, language: ?[]const u8, path_storage: *[4096]u8) ?FacePath {
+/// The path lives in `path_storage`.
+pub fn fallbackFacePath(gpa: std.mem.Allocator, codepoint: u21, options: Options, path_storage: *[4096]u8) ?FacePath {
     const SysBackend = Backend orelse return null;
     if (!@hasDecl(SysBackend, "selectFallbackForCodepoint")) return null;
 
     var backend = SysBackend.init() catch return null;
     defer backend.deinit();
-    if (@hasField(SysBackend, "language")) backend.language = language;
+    options.apply(&backend);
 
     const needs_allocator = @typeInfo(@TypeOf(SysBackend.selectFallbackForCodepoint)).@"fn".param_types.len == 4;
     const handle: discovery.Handle = if (needs_allocator)
@@ -108,11 +123,12 @@ pub fn fallbackFacePath(gpa: std.mem.Allocator, codepoint: u21, language: ?[]con
 /// Every installed family no longer than `max_name_len`, alphabetically.
 /// Empty without a backend. Names slice into `name_storage`; both buffers
 /// are hard caps, so the list may be truncated.
-pub fn availableFamilies(names_buf: [][]const u8, name_storage: []u8, gpa: std.mem.Allocator, max_name_len: usize) []const []const u8 {
+pub fn availableFamilies(names_buf: [][]const u8, name_storage: []u8, gpa: std.mem.Allocator, max_name_len: usize, options: Options) []const []const u8 {
     const SysBackend = Backend orelse return names_buf[0..0];
 
     var backend = SysBackend.init() catch return names_buf[0..0];
     defer backend.deinit();
+    options.apply(&backend);
 
     const families = backend.availableFamilies(names_buf, name_storage, gpa);
 

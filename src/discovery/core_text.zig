@@ -1,7 +1,7 @@
 // Derived from font-kit (MIT); see THIRD_PARTY_LICENSES.
 const std = @import("std");
 const discovery = @import("../discovery.zig");
-const parsing = @import("../parsing.zig");
+const rasterization = @import("../rasterization.zig");
 const unicode = @import("../unicode.zig");
 
 // NOTE: ported from vendor/font-kit (src/sources/core_text.rs,
@@ -53,6 +53,9 @@ pub const CoreText = struct {
     /// BCP 47 tag steering `selectFallbackForCodepoint` (e.g. Japanese vs.
     /// Chinese Han glyphs); `null` leaves it to the user's system languages.
     language: ?[]const u8 = null,
+    /// List and fall back to Apple `hvgl` faces (PingFang's system UI
+    /// faces) when libhvf can draw them.
+    allow_apple_hvgl: bool = true,
 
     pub fn init() discovery.SelectionError!CoreText {
         return .{};
@@ -74,7 +77,6 @@ pub const CoreText = struct {
         path_storage: []u8,
         allocator: std.mem.Allocator,
     ) discovery.SelectionError!discovery.FamilyHandle {
-        _ = self;
         std.debug.assert(handle_buf.len == properties_buf.len);
 
         if (std.mem.eql(u8, family_name, generic_family_names.system_ui))
@@ -133,9 +135,11 @@ pub const CoreText = struct {
             if (properties.weight_range != null or properties.stretch_range != null) {
                 if (listsPath(handle_buf[0..out_count], path)) continue;
             }
+            const font_index = resolveFontIndex(desc, path, io, allocator);
+            if (!self.drawable(io, path, font_index)) continue;
             path_offset += path.len;
 
-            handle_buf[out_count] = .{ .path = .{ .path = path, .font_index = resolveFontIndex(desc, path, io, allocator) } };
+            handle_buf[out_count] = .{ .path = .{ .path = path, .font_index = font_index } };
             properties_buf[out_count] = properties;
             out_count += 1;
         }
@@ -144,30 +148,64 @@ pub const CoreText = struct {
         return .{ .fonts = handle_buf[0..out_count], .properties = properties_buf[0..out_count] };
     }
 
-    /// Lists every font family installed on this machine, in
-    /// `CTFontManagerCopyAvailableFontFamilyNames` order (CoreText's own
-    /// catalog — the same list Font Book shows). See `discovery.FamilyList`
-    /// for the buffer contract.
+    /// Lists every font family installed on this machine whose default face
+    /// we can draw, in `CTFontManagerCopyAvailableFontFamilyNames` order
+    /// (CoreText's own catalog — the same list Font Book shows). See
+    /// `discovery.FamilyList` for the buffer contract.
     pub fn availableFamilies(
         self: *const CoreText,
         names_buf: [][]const u8,
         name_storage: []u8,
-        _: std.mem.Allocator,
+        allocator: std.mem.Allocator,
     ) []const []const u8 {
-        _ = self;
         var list: discovery.FamilyList = .{ .names = names_buf, .storage = name_storage };
 
         const families = c.CTFontManagerCopyAvailableFontFamilyNames() orelse return list.slice();
         defer c.CFRelease(families);
 
+        var threaded: std.Io.Threaded = .init(allocator, .{});
+        defer threaded.deinit();
+        const io = threaded.io();
+
         var buf: [256]u8 = undefined;
         const count: usize = @intCast(c.CFArrayGetCount(families));
         for (0..count) |i| {
             const name: c.CFStringRef = @ptrCast(@alignCast(c.CFArrayGetValueAtIndex(families, @intCast(i)) orelse continue));
+            if (!self.familyDrawable(name, io, allocator)) continue;
             if (c.CFStringGetCString(name, &buf, buf.len, c.kCFStringEncodingUTF8) == 0) continue;
             list.append(std.mem.sliceTo(&buf, 0));
         }
         return list.slice();
+    }
+
+    /// Whether the face CoreText matches for family `name` alone is
+    /// drawable. One match per family: listing every member is the
+    /// `CTFontCollection` expansion `selectSystemUiFamily` avoids.
+    fn familyDrawable(self: *const CoreText, name: c.CFStringRef, io: std.Io, allocator: std.mem.Allocator) bool {
+        var keys = [_]c.CFTypeRef{c.kCTFontFamilyNameAttribute};
+        var values = [_]c.CFTypeRef{name};
+        const attributes = c.CFDictionaryCreate(null, @ptrCast(&keys), @ptrCast(&values), 1, &c.kCFTypeDictionaryKeyCallBacks, &c.kCFTypeDictionaryValueCallBacks) orelse return false;
+        defer c.CFRelease(attributes);
+        const query = c.CTFontDescriptorCreateWithAttributes(attributes) orelse return false;
+        defer c.CFRelease(query);
+        const matched = c.CTFontDescriptorCreateMatchingFontDescriptor(query, null) orelse return false;
+        defer c.CFRelease(matched);
+
+        var path_buf: [4096]u8 = undefined;
+        const path = copyFilePath(matched, &path_buf) orelse return false;
+        const file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return false;
+        defer file.close(io);
+        // Naming the face reads every face's `name` table, which doubles the cost of listing.
+        return discovery.facesDrawable(io, file, self.allow_apple_hvgl) orelse
+            discovery.faceIsDrawable(io, file, resolveFontIndex(matched, path, io, allocator), self.allow_apple_hvgl);
+    }
+
+    // One directory pread; `CTFontCopyAvailableTables` would parse the whole
+    // file through libFontParser (~7ms on a cold fallback).
+    fn drawable(self: *const CoreText, io: std.Io, path: []const u8, face_index: u32) bool {
+        const file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return false;
+        defer file.close(io);
+        return discovery.faceIsDrawable(io, file, face_index, self.allow_apple_hvgl);
     }
 
     /// Finds a font covering `codepoint` via CoreText's own system cascade
@@ -179,20 +217,19 @@ pub const CoreText = struct {
     /// Which family a cascade bottoms out at depends on the *base* font
     /// passed in, not just the codepoint's script: an empty/system-UI base
     /// resolves CJK to `PingFangUI.ttc`, a private system-UI face whose
-    /// glyphs live only in Apple's proprietary `hvgl` table (no
-    /// glyf/CFF/CFF2 -- unrasterizable by any standard OpenType parser).
-    /// Seeding from each generic content-font family instead (same families
-    /// `generic_family_names` already maps for direct lookups) tends to
-    /// land on the real content font (e.g. `Songti.ttc` for CJK), so try
-    /// each and verify actual outline coverage in the matched face's own
-    /// table directory rather than trusting the first cascade hit.
+    /// glyphs live only in Apple's `hvgl` table, drawable only through
+    /// libhvf. Seeding from each generic content-font family instead (same
+    /// families `generic_family_names` already maps for direct lookups)
+    /// tends to land on the real content font (e.g. `Songti.ttc` for CJK),
+    /// so try each and check the matched face's own table directory for
+    /// something drawable rather than trusting the first cascade hit.
     ///
-    /// The system-UI cascade is still tried first for everything but Han
-    /// and kana: it's what native apps render UI text with (SF Arabic,
-    /// SF Hebrew, Thonburi UI, Apple SD Gothic Neo), where the content seeds
-    /// land on Times New Roman's Arabic or AppleMyungjo's serif Hangul. For
-    /// kana it picks a Chinese symbols font, and for Han the unusable
-    /// PingFangUI.
+    /// The system-UI cascade is tried first: it's what native apps render UI
+    /// text with (SF Arabic, SF Hebrew, Thonburi UI, Apple SD Gothic Neo,
+    /// PingFang), where the content seeds land on Times New Roman's Arabic or
+    /// AppleMyungjo's serif Hangul. Skipped for kana, where it picks a
+    /// Chinese symbols font, and for Han when PingFangUI's `hvgl` can't be
+    /// drawn.
     pub fn selectFallbackForCodepoint(
         self: *const CoreText,
         codepoint: u21,
@@ -213,9 +250,13 @@ pub const CoreText = struct {
         defer if (language_cfstr) |language| c.CFRelease(language);
 
         const script = unicode.scriptOf(codepoint);
-        const han_or_kana = for ([_]*const [4]u8{ "Hani", "Hira", "Kana", "Bopo" }) |tag| {
+        const kana = for ([_]*const [4]u8{ "Hira", "Kana" }) |tag| {
             if (std.mem.eql(u8, &script, tag)) break true;
         } else false;
+        const han = for ([_]*const [4]u8{ "Hani", "Bopo" }) |tag| {
+            if (std.mem.eql(u8, &script, tag)) break true;
+        } else false;
+        const skip_system_ui = kana or (han and !(self.allow_apple_hvgl and rasterization.hvgl.available()));
 
         const base_families = [_]?[]const u8{
             null,
@@ -227,7 +268,7 @@ pub const CoreText = struct {
         defer threaded.deinit();
         const io = threaded.io();
 
-        for (base_families[@intFromBool(han_or_kana)..]) |maybe_family_name| {
+        for (base_families[@intFromBool(skip_system_ui)..]) |maybe_family_name| {
             // Size is irrelevant here -- only the resulting cascade list matters.
             const base_font = if (maybe_family_name) |family_name| blk: {
                 const family_cfstr = c.CFStringCreateWithBytes(null, family_name.ptr, @intCast(family_name.len), c.kCFStringEncodingUTF8, 0) orelse continue;
@@ -253,7 +294,7 @@ pub const CoreText = struct {
 
             const path = copyFilePath(matched_descriptor, path_storage) orelse continue;
             const font_index = resolveFontIndex(matched_descriptor, path, io, allocator);
-            if (!faceHasOutlines(io, path, font_index)) continue;
+            if (!self.drawable(io, path, font_index)) continue;
             return .{ .path = .{ .path = path, .font_index = font_index } };
         }
         return discovery.SelectionError.NotFound;
@@ -304,18 +345,6 @@ fn selectSystemUiFamily(
 
     if (out_count == 0) return discovery.SelectionError.NotFound;
     return .{ .fonts = handle_buf[0..out_count], .properties = properties_buf[0..out_count] };
-}
-
-/// True if the face at `path`/`face_index` has an outline table this codebase
-/// can rasterize. Read from that face's own table directory rather than asked
-/// of CoreText: `CTFontCopyAvailableTables` makes CoreText build a CGFont and
-/// parse the whole file through libFontParser (~7ms on the first cold
-/// fallback), where the directory is one pread of a file the caller is about
-/// to open anyway.
-fn faceHasOutlines(io: std.Io, path: []const u8, face_index: u32) bool {
-    const file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return false;
-    defer file.close(io);
-    return parsing.Font.faceHasOutlineTable(io, file, face_index) catch false;
 }
 
 fn familyNameIs(desc: c.CTFontDescriptorRef, name: []const u8) bool {
