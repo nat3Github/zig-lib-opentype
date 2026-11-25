@@ -205,26 +205,36 @@ pub const Fontconfig = struct {
             if (@as(u32, @bitCast(index)) >> 16 != 0) continue;
 
             const path = self.getString(patt, FC_FILE) orelse continue;
-            if (path_offset + path.len > path_storage.len) break;
-            const owned_path = path_storage[path_offset..][0..path.len];
-            @memcpy(owned_path, path);
-            path_offset += path.len;
-
-            const slant = self.getInteger(patt, FC_SLANT) orelse FC_SLANT_ROMAN;
             const weight_range = self.getRange(patt, FC_WEIGHT);
             const width_range = self.getRange(patt, FC_WIDTH);
+            // Fontconfig also lists a variable face's default instance as a
+            // static pattern at the same index; the whole face covers it.
+            const slot = if (listedFace(handle_buf[0..count], path, faceIndex(index))) |listed| blk: {
+                if (weight_range == null and width_range == null) continue;
+                if (properties_buf[listed].weight_range != null or properties_buf[listed].stretch_range != null) continue;
+                break :blk listed;
+            } else count;
+            if (slot == count and path_offset + path.len > path_storage.len) break;
+            const owned_path = if (slot == count) blk: {
+                const owned = path_storage[path_offset..][0..path.len];
+                @memcpy(owned, path);
+                path_offset += path.len;
+                break :blk owned;
+            } else handle_buf[slot].path.path;
+
+            const slant = self.getInteger(patt, FC_SLANT) orelse FC_SLANT_ROMAN;
             const weight: f64 = if (weight_range) |r| r[0] else @floatFromInt(self.getInteger(patt, FC_WEIGHT) orelse FC_WEIGHT_REGULAR);
             const width: f64 = if (width_range) |r| r[0] else @floatFromInt(self.getInteger(patt, FC_WIDTH) orelse FC_WIDTH_NORMAL);
 
-            handle_buf[count] = .{ .path = .{ .path = owned_path, .font_index = faceIndex(index) } };
-            properties_buf[count] = .{
+            handle_buf[slot] = .{ .path = .{ .path = owned_path, .font_index = faceIndex(index) } };
+            properties_buf[slot] = .{
                 .style = slantToStyle(slant),
                 .weight = .{ .value = self.openTypeWeight(weight) },
                 .stretch = .{ .value = @floatCast(width / 100.0) },
                 .weight_range = if (weight_range) |r| .{ .min = self.openTypeWeight(r[0]), .max = self.openTypeWeight(r[1]) } else null,
                 .stretch_range = if (width_range) |r| .{ .min = @floatCast(r[0] / 100.0), .max = @floatCast(r[1] / 100.0) } else null,
             };
-            count += 1;
+            if (slot == count) count += 1;
         }
 
         if (count == 0) return discovery.SelectionError.NotFound;
@@ -364,6 +374,13 @@ pub const Fontconfig = struct {
         return @floatCast(self.lib.FcWeightToOpenTypeDouble(fc_weight));
     }
 };
+
+fn listedFace(handles: []const discovery.Handle, path: []const u8, font_index: u32) ?usize {
+    for (handles, 0..) |handle, i| {
+        if (handle.path.font_index == font_index and std.mem.eql(u8, handle.path.path, path)) return i;
+    }
+    return null;
+}
 
 fn slantToStyle(slant: c_int) discovery.Style {
     if (slant >= FC_SLANT_OBLIQUE) return .oblique;
