@@ -192,50 +192,19 @@ pub const Fontconfig = struct {
         defer self.lib.FcFontSetDestroy(font_set);
 
         if (font_set.nfont == 0) return discovery.SelectionError.NotFound;
-        const patterns = font_set.fonts[0..@intCast(font_set.nfont)];
-        var count: usize = 0;
-        var path_offset: usize = 0;
-        for (patterns) |maybe_patt| {
-            if (count >= handle_buf.len) break;
+        var collector: FamilyCollector = .{ .handles = handle_buf, .properties = properties_buf, .path_storage = path_storage };
+        for (font_set.fonts[0..@intCast(font_set.nfont)]) |maybe_patt| {
             const patt = maybe_patt orelse continue;
-
-            const index = self.getInteger(patt, FC_INDEX) orelse 0;
-            // A variable face is listed once whole (weight/width as ranges)
-            // plus once per named instance; the whole face covers them all.
-            if (@as(u32, @bitCast(index)) >> 16 != 0) continue;
-
-            const path = self.getString(patt, FC_FILE) orelse continue;
-            const weight_range = self.getRange(patt, FC_WEIGHT);
-            const width_range = self.getRange(patt, FC_WIDTH);
-            // Fontconfig also lists a variable face's default instance as a
-            // static pattern at the same index; the whole face covers it.
-            const slot = if (listedFace(handle_buf[0..count], path, faceIndex(index))) |listed| blk: {
-                if (weight_range == null and width_range == null) continue;
-                if (properties_buf[listed].weight_range != null or properties_buf[listed].stretch_range != null) continue;
-                break :blk listed;
-            } else count;
-            if (slot == count and path_offset + path.len > path_storage.len) break;
-            const owned_path = if (slot == count) blk: {
-                const owned = path_storage[path_offset..][0..path.len];
-                @memcpy(owned, path);
-                path_offset += path.len;
-                break :blk owned;
-            } else handle_buf[slot].path.path;
-
-            const slant = self.getInteger(patt, FC_SLANT) orelse FC_SLANT_ROMAN;
-            const weight: f64 = if (weight_range) |r| r[0] else @floatFromInt(self.getInteger(patt, FC_WEIGHT) orelse FC_WEIGHT_REGULAR);
-            const width: f64 = if (width_range) |r| r[0] else @floatFromInt(self.getInteger(patt, FC_WIDTH) orelse FC_WIDTH_NORMAL);
-
-            handle_buf[slot] = .{ .path = .{ .path = owned_path, .font_index = faceIndex(index) } };
-            properties_buf[slot] = .{
-                .style = slantToStyle(slant),
-                .weight = .{ .value = self.openTypeWeight(weight) },
-                .stretch = .{ .value = @floatCast(width / 100.0) },
-                .weight_range = if (weight_range) |r| .{ .min = self.openTypeWeight(r[0]), .max = self.openTypeWeight(r[1]) } else null,
-                .stretch_range = if (width_range) |r| .{ .min = @floatCast(r[0] / 100.0), .max = @floatCast(r[1] / 100.0) } else null,
+            const listed: FamilyCollector.Listed = .{
+                .path = self.getString(patt, FC_FILE) orelse continue,
+                .index = self.getInteger(patt, FC_INDEX) orelse 0,
+                .slant = self.getInteger(patt, FC_SLANT) orelse FC_SLANT_ROMAN,
+                .weight = if (self.getRange(patt, FC_WEIGHT)) |r| .{ .range = r } else .{ .single = @floatFromInt(self.getInteger(patt, FC_WEIGHT) orelse FC_WEIGHT_REGULAR) },
+                .width = if (self.getRange(patt, FC_WIDTH)) |r| .{ .range = r } else .{ .single = @floatFromInt(self.getInteger(patt, FC_WIDTH) orelse FC_WIDTH_NORMAL) },
             };
-            if (slot == count) count += 1;
+            if (!collector.add(listed, self.lib.FcWeightToOpenTypeDouble)) break;
         }
+        const count = collector.count;
 
         if (count == 0) return discovery.SelectionError.NotFound;
         return .{ .fonts = handle_buf[0..count], .properties = properties_buf[0..count] };
@@ -369,9 +338,79 @@ pub const Fontconfig = struct {
         if (self.lib.FcRangeGetDouble(range orelse return null, &begin, &end) == 0) return null;
         return .{ begin, end };
     }
+};
 
-    fn openTypeWeight(self: *const Fontconfig, fc_weight: f64) f32 {
-        return @floatCast(self.lib.FcWeightToOpenTypeDouble(fc_weight));
+/// Turns `FcFontList` patterns into a family's handles and properties,
+/// written into caller-owned buffers; `selectFamilyByName` feeds it.
+pub const FamilyCollector = struct {
+    handles: []discovery.Handle,
+    properties: []discovery.Properties,
+    path_storage: []u8,
+    count: usize = 0,
+    path_offset: usize = 0,
+
+    /// One listed pattern; missing objects already replaced by fontconfig's defaults.
+    pub const Listed = struct {
+        path: []const u8,
+        index: c_int,
+        slant: c_int,
+        weight: Value,
+        width: Value,
+
+        /// A variable face lists its axis as a range, a static one as a single value.
+        pub const Value = union(enum) { single: f64, range: [2]f64 };
+    };
+
+    pub const WeightToOpenType = *const fn (f64) callconv(.c) f64;
+
+    /// False once the buffers are full.
+    pub fn add(self: *FamilyCollector, listed: Listed, weight_to_open_type: WeightToOpenType) bool {
+        std.debug.assert(self.handles.len == self.properties.len);
+        if (self.count >= self.handles.len) return false;
+        // A variable face is listed once whole (weight/width as ranges)
+        // plus once per named instance; the whole face covers them all.
+        if (@as(u32, @bitCast(listed.index)) >> 16 != 0) return true;
+
+        const is_variable = listed.weight == .range or listed.width == .range;
+        // Fontconfig also lists a variable face's default instance as a
+        // static pattern at the same index; the whole face covers it.
+        const slot = if (listedFace(self.handles[0..self.count], listed.path, faceIndex(listed.index))) |slot| blk: {
+            if (!is_variable) return true;
+            if (self.properties[slot].weight_range != null or self.properties[slot].stretch_range != null) return true;
+            break :blk slot;
+        } else self.count;
+        const path = if (slot == self.count) blk: {
+            if (listed.path.len > self.path_storage.len - self.path_offset) return false;
+            const owned = self.path_storage[self.path_offset..][0..listed.path.len];
+            @memcpy(owned, listed.path);
+            self.path_offset += listed.path.len;
+            break :blk owned;
+        } else self.handles[slot].path.path;
+
+        const weight = switch (listed.weight) {
+            .single => |value| value,
+            .range => |r| r[0],
+        };
+        const width = switch (listed.width) {
+            .single => |value| value,
+            .range => |r| r[0],
+        };
+        self.handles[slot] = .{ .path = .{ .path = path, .font_index = faceIndex(listed.index) } };
+        self.properties[slot] = .{
+            .style = slantToStyle(listed.slant),
+            .weight = .{ .value = @floatCast(weight_to_open_type(weight)) },
+            .stretch = .{ .value = @floatCast(width / 100.0) },
+            .weight_range = switch (listed.weight) {
+                .single => null,
+                .range => |r| .{ .min = @floatCast(weight_to_open_type(r[0])), .max = @floatCast(weight_to_open_type(r[1])) },
+            },
+            .stretch_range = switch (listed.width) {
+                .single => null,
+                .range => |r| .{ .min = @floatCast(r[0] / 100.0), .max = @floatCast(r[1] / 100.0) },
+            },
+        };
+        if (slot == self.count) self.count += 1;
+        return true;
     }
 };
 

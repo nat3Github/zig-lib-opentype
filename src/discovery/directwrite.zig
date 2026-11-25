@@ -19,6 +19,7 @@ const discovery = @import("../discovery.zig");
 // list family members, instead of a second pass that reopens and reparses
 // every font file's tables.
 const c = @import("directwrite_bindings.zig");
+pub const AxisRange = c.DWRITE_FONT_AXIS_RANGE;
 
 pub const DirectWrite = struct {
     /// DirectWrite has no native CSS-generic-alias resolution (no family is
@@ -237,7 +238,7 @@ fn familyName(family: *c.IDWriteFontFamily, buf: []u8) ?[]const u8 {
     return utf16ToUtf8(buf, utf16_buf[0..len]);
 }
 
-const FontResult = struct {
+pub const FontResult = struct {
     path: []const u8,
     font_index: u32,
     properties: discovery.Properties,
@@ -281,9 +282,13 @@ fn readAxisRanges(font_face: *c.IDWriteFontFace, properties: *discovery.Properti
     const axis_count = resource.?.vtable.GetFontAxisCount(resource.?);
     if (axis_count == 0 or axis_count > ranges.len) return;
     if (resource.?.vtable.GetFontAxisRanges(resource.?, &ranges, axis_count) != c.S_OK) return;
-    for (ranges[0..axis_count]) |range| {
+    applyAxisRanges(ranges[0..axis_count], properties);
+}
+
+pub fn applyAxisRanges(ranges: []const AxisRange, properties: *discovery.Properties) void {
+    for (ranges) |range| {
         // Old GX fonts (Skia) scale wght/wdth around 1.0, not CSS units.
-        if (range.minValue < 1.0 or range.maxValue > 1000.0 or range.minValue >= range.maxValue) continue;
+        if (!(range.minValue >= 1.0 and range.maxValue <= 1000.0 and range.minValue < range.maxValue)) continue;
         if (range.axisTag == axisTag("wght")) {
             properties.weight_range = .{ .min = range.minValue, .max = range.maxValue };
         } else if (range.axisTag == axisTag("wdth")) {
@@ -292,13 +297,13 @@ fn readAxisRanges(font_face: *c.IDWriteFontFace, properties: *discovery.Properti
     }
 }
 
-fn axisTag(tag: *const [4]u8) c.DWRITE_FONT_AXIS_TAG {
+pub fn axisTag(tag: *const [4]u8) c.DWRITE_FONT_AXIS_TAG {
     return std.mem.readInt(u32, tag, .little);
 }
 
 /// Style is part of the key: an italic named instance of the same file is a
 /// separate candidate for `findPreferredStyle`.
-fn listsFace(handles: []const discovery.Handle, properties: []const discovery.Properties, result: FontResult) bool {
+pub fn listsFace(handles: []const discovery.Handle, properties: []const discovery.Properties, result: FontResult) bool {
     for (handles, properties) |handle, listed| {
         if (handle.path.font_index == result.font_index and listed.style == result.properties.style and
             std.mem.eql(u8, handle.path.path, result.path)) return true;
@@ -337,7 +342,7 @@ const stretch_mapping = [9]discovery.Stretch{
     discovery.Stretch.ultra_expanded,
 };
 
-fn stretchFromDWrite(stretch: c.DWRITE_FONT_STRETCH) discovery.Stretch {
+pub fn stretchFromDWrite(stretch: c.DWRITE_FONT_STRETCH) discovery.Stretch {
     if (stretch < 1 or stretch > 9) return discovery.Stretch.normal;
     return stretch_mapping[stretch - 1];
 }
@@ -389,7 +394,7 @@ fn copyFilePath(font_face: *c.IDWriteFontFace, buf: []u8) ?[]const u8 {
 /// `std.unicode.utf16LeToUtf8` asserts `buf` is large enough rather than
 /// erroring, so bound-check first: UTF-8 never needs more than 3 bytes per
 /// UTF-16 code unit (a surrogate pair is 2 units for 4 bytes).
-fn utf16ToUtf8(buf: []u8, utf16: []const u16) ?[]const u8 {
+pub fn utf16ToUtf8(buf: []u8, utf16: []const u16) ?[]const u8 {
     if (utf16.len * 3 > buf.len) return null;
     const written = std.unicode.utf16LeToUtf8(buf, utf16) catch return null;
     return buf[0..written];
