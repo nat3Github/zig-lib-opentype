@@ -13,8 +13,9 @@ to Zig and modified.
                                          src/rasterization/rasterizer.zig,
                                          src/rasterization/cff_hints.zig,
                                          src/hinting.zig, src/woff2/reconstruct.zig,
-                                         src/woff2/woff2.zig, gvar deltas in
-                                         src/parsing.zig
+                                         src/woff2/woff2.zig,
+                                         src/rasterization/hvgl.zig, gvar
+                                         deltas in src/parsing.zig
   brotli-decompressor     BSD-3-Clause   src/woff2/ (Brotli decoder, dictionary)
     731d7d5
   brotli 1.2.0            MIT            src/woff2/bit_reader.zig, parts of
@@ -31,6 +32,9 @@ to Zig and modified.
 
 Portions of this software are copyright (C) 2006-2025 The FreeType Project
 (www.freetype.org). All rights reserved.
+
+src/rasterization/hvgl.zig ports FreeType's src/hvf/, copyright (C)
+2025-2026 Apple Inc., distributed under the FreeType Project License.
 
 
 ================================================================================

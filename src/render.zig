@@ -1,6 +1,6 @@
 //! Library entry point for rasterizing a shaped glyph run. Owns the render
 //! policy that decides *how* to rasterize each glyph (colr/sbix/cbdt/glyf/
-//! CFF/CFF2 dispatch, CFF hinting below 28ppem, auto-opsz instancing,
+//! CFF/CFF2/hvgl dispatch, CFF hinting below 28ppem, auto-opsz instancing,
 //! subpixel phase from pen position, coverage-contrast darkening) so callers
 //! don't have to reimplement it — `rasterization.zig`'s functions are the
 //! primitives this composes, not something callers pick among directly.
@@ -140,6 +140,8 @@ pub const Renderer = struct {
     sbix_data: ?[]const u8,
     cblc_data: ?[]const u8,
     cbdt_data: ?[]const u8,
+    /// Shared by copies like `cff_context`; null without libhvf or `hvgl`.
+    hvgl_scaler: if (rasterization.hvgl_enabled) ?*rasterization.hvgl.Scaler else void,
     ppem: f32,
     coverage_lut: *const [256]u8,
     normalized: []const f32,
@@ -226,6 +228,12 @@ pub const Renderer = struct {
         }
         errdefer if (cff_context) |ctx| state_allocator.destroy(ctx);
 
+        const hvgl_scaler = if (!rasterization.hvgl_enabled) {} else if (font.tableData(.{ 'h', 'v', 'g', 'l' })) |hvgl_table|
+            try rasterization.hvgl.Scaler.init(state_allocator, hvgl_table, font.tableData(.{ 'h', 'v', 'p', 'm' }))
+        else
+            null;
+        errdefer if (rasterization.hvgl_enabled) if (hvgl_scaler) |scaler| scaler.deinit(state_allocator);
+
         // FreeType's tt_face_init: only an empty glyf may go without loca.
         const glyf_data = font.tableData(.{ 'g', 'l', 'y', 'f' });
         const loca_data = font.tableData(.{ 'l', 'o', 'c', 'a' });
@@ -245,6 +253,7 @@ pub const Renderer = struct {
             .sbix_data = font.tableData(.{ 's', 'b', 'i', 'x' }),
             .cblc_data = font.tableData(.{ 'C', 'B', 'L', 'C' }),
             .cbdt_data = font.tableData(.{ 'C', 'B', 'D', 'T' }),
+            .hvgl_scaler = hvgl_scaler,
             .ppem = ppem,
             .coverage_lut = undefined,
             .num_glyphs = maxp.num_glyphs,
@@ -366,6 +375,7 @@ pub const Renderer = struct {
         if (self.normalized.len != 0) state_allocator.free(self.normalized);
         self.dropGlyfHinting(state_allocator);
         if (self.cff_context) |ctx| state_allocator.destroy(ctx);
+        if (rasterization.hvgl_enabled) if (self.hvgl_scaler) |scaler| scaler.deinit(state_allocator);
     }
 
     fn anyNonDefault(coords: []const f32) bool {
@@ -464,6 +474,8 @@ pub const Renderer = struct {
             const outline = try ctx.outline(scratch_allocator, glyph_id, self.normalized);
             defer scratch_allocator.free(outline.segments);
             return rasterization.rasterizeCffOutline(scratch_allocator, output_allocator, outline, units_per_em, self.ppem, phase, self.embolden, want_pixels, self.coverage_lut);
+        } else if (rasterization.hvgl_enabled and self.hvgl_scaler != null) {
+            return rasterization.rasterizeHvgl(scratch_allocator, output_allocator, self.hvgl_scaler.?, glyph_id, self.normalized, units_per_em, self.ppem, phase, self.embolden, want_pixels, self.coverage_lut);
         } else {
             return error.InvalidTableFormat;
         }

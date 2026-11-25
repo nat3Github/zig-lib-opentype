@@ -25,6 +25,13 @@ const parsing = @import("parsing.zig");
 const hinting = @import("hinting.zig");
 
 pub const cff_hint = @import("rasterization/cff_hints.zig");
+/// Apple `hvgl` outlines through the OS's libhvf (`-Dhvgl`, Apple targets).
+pub const hvgl_enabled = @import("build_options").hvgl;
+pub const hvgl = if (hvgl_enabled) @import("rasterization/hvgl.zig") else struct {
+    pub fn available() bool {
+        return false;
+    }
+};
 
 pub const ftMulFix = common.ftMulFix;
 pub const ftDivFix = common.ftDivFix;
@@ -42,6 +49,7 @@ const Rasterizer = @import("rasterization/rasterizer.zig").Rasterizer;
 
 test {
     _ = cff_hint;
+    _ = hvgl;
     _ = colr;
     _ = common;
     _ = mask_gamma;
@@ -134,6 +142,27 @@ pub fn rasterizeCffOutline(
     }
 
     return common.renderScaledCffSegments(alloc, output_allocator, scaled, embolden, want_pixels, coverage_lut, common.maxBitmapDimension(ppem));
+}
+
+/// `scaler`'s glyph `glyph_id` at `normalized_coords`, scaled like a CFF
+/// outline (hvgl coordinates are fractional font units).
+pub fn rasterizeHvgl(
+    alloc: Allocator,
+    output_allocator: Allocator,
+    scaler: *hvgl.Scaler,
+    glyph_id: u16,
+    normalized_coords: []const f32,
+    units_per_em: u16,
+    ppem: f32,
+    phase: SubpixelOffset,
+    embolden: i32,
+    want_pixels: bool,
+    coverage_lut: ?*const [256]u8,
+) (RasterizeError || parsing.Font.ParseError)!Bitmap8bit {
+    const segments = try scaler.outline(alloc, glyph_id, normalized_coords, ppemScale(units_per_em, ppem), phase);
+    defer alloc.free(segments);
+    if (segments.len == 0) return .empty;
+    return common.renderScaledCffSegments(alloc, output_allocator, segments, embolden, want_pixels, coverage_lut, common.maxBitmapDimension(ppem));
 }
 
 pub const CffHintError = RasterizeError || cff_hint.interp.InterpError || parsing.Font.ParseError;

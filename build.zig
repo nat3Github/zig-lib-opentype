@@ -71,6 +71,12 @@ pub fn build(b: *std.Build) void {
         "Embed the Thai/Lao/Khmer/Burmese word dictionaries (~988 KB, ICU 78.1) as unicode.WordDictionaries.embedded, the default for line breaking. Off: callers supply their own or get plain UAX #14 (breaks only at spaces/punctuation in those scripts)",
     ) orelse true;
 
+    const enable_hvgl = b.option(
+        bool,
+        "hvgl",
+        "Render Apple hvgl outlines (PingFang's system UI faces) through the OS's libhvf, dlopen'd at runtime (macOS 15.4+/iOS 18.4+; older systems just skip them)",
+    ) orelse target.result.os.tag.isDarwin();
+
     const discovery_options = b.addOptions();
     discovery_options.addOption(bool, "font_fallback", enable_font_fallback);
     discovery_options.addOption(bool, "fontconfig", enable_fontconfig);
@@ -79,6 +85,7 @@ pub fn build(b: *std.Build) void {
     discovery_options.addOption(bool, "android", enable_android);
     discovery_options.addOption(bool, "manifest", enable_manifest);
     discovery_options.addOption(bool, "woff2", enable_woff2);
+    discovery_options.addOption(bool, "hvgl", enable_hvgl);
     discovery_options.addOption(bool, "word_dictionaries", enable_word_dictionaries);
 
     const mod = b.addModule("opentype", .{
