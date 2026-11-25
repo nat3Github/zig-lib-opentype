@@ -101,6 +101,8 @@ pub fn build(b: *std.Build) void {
         mod.linkFramework("CoreFoundation", .{});
         mod.linkFramework("CoreText", .{});
         mod.link_libc = true;
+        // Cross builds (iOS) find the SDK's frameworks only under `--sysroot <SDK>`, which prefixes these.
+        if (!target.query.isNative()) mod.addSystemFrameworkPath(.{ .cwd_relative = "/System/Library/Frameworks" });
     }
 
     // Same rationale as CoreText: dwrite.lib/ole32.lib only get linked when
