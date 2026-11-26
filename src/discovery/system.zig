@@ -34,8 +34,16 @@ pub fn mapFaceFile(io: std.Io, path: []const u8) ?std.Io.File.MemoryMap {
     const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
     defer file.close(io);
     const size = (file.stat(io) catch return null).size;
+    const len = std.math.cast(usize, size) orelse return null;
+    if (len == 0) return null;
+    // std maps with MAP_SHARED_VALIDATE, which Linux < 4.15 (still shipped on
+    // Android 12 phones) rejects with EINVAL, and std panics on EINVAL.
+    if (@import("builtin").os.tag == .linux) {
+        const memory = std.posix.mmap(null, len, .{ .READ = true }, .{ .TYPE = .SHARED }, file.handle, 0) catch return null;
+        return .{ .file = file, .offset = 0, .memory = memory, .section = {} };
+    }
     return file.createMemoryMap(io, .{
-        .len = std.math.cast(usize, size) orelse return null,
+        .len = len,
         .protection = .{ .read = true },
         .populate = false,
     }) catch null;
