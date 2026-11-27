@@ -5,14 +5,6 @@ const discovery = @import("../discovery.zig");
 // NOTE: ported from vendor/font-kit (src/sources/directwrite.rs,
 // src/loaders/directwrite.rs) — see CLAUDE.md vendor list.
 //
-// UNVERIFIED: this backend (and its `directwrite_bindings.zig` COM
-// bindings) compiles for `x86_64-windows` but has never been *run* — no
-// Windows machine was available. GUIDs and vtable layouts in the bindings
-// file were checked against a third-party transcription of dwrite.h rather
-// than derived by guesswork, but a wrong GUID or misordered vtable slot
-// only shows up at runtime, so treat this as a first draft to exercise on
-// real Windows before trusting it.
-//
 // Diverges from font-kit in the same way the CoreText/Fontconfig backends
 // do: weight/stretch/style come straight off `IDWriteFont` (`GetWeight`/
 // `GetStretch`/`GetStyle`), the same object this backend already opens to
@@ -248,6 +240,8 @@ fn readFont(family: *c.IDWriteFontFamily, index: u32, path_buf: []u8) ?FontResul
     var font: ?*c.IDWriteFont = null;
     if (family.vtable.GetFont(family, index, &font) != c.S_OK or font == null) return null;
     defer _ = font.?.vtable.Release(font.?);
+    // A family also lists synthetic bold/oblique variants; the handle names the unmodified file, so they would misreport its style.
+    if (font.?.vtable.GetSimulations(font.?) != c.DWRITE_FONT_SIMULATIONS_NONE) return null;
 
     var font_face: ?*c.IDWriteFontFace = null;
     if (font.?.vtable.CreateFontFace(font.?, &font_face) != c.S_OK or font_face == null) return null;

@@ -17,8 +17,7 @@
 // win32metadata-generated, vendor/zigwin32/win32/graphics/direct_write.zig)
 // — the GUIDs and vtable slot orders declared here match exactly.
 //
-// UNVERIFIED: cross-compiles for x86_64-windows but has never been run (no
-// Windows machine available). Only the methods this backend calls are
+// Only the methods this backend calls are
 // declared; interface methods that come *before* a needed one in the real
 // vtable are kept as opaque placeholder fields (never called, but required
 // to preserve the offsets of the methods after them) — methods declared
@@ -65,6 +64,9 @@ pub const DWRITE_FONT_STYLE = u32;
 pub const DWRITE_FONT_STYLE_NORMAL: DWRITE_FONT_STYLE = 0;
 pub const DWRITE_FONT_STYLE_OBLIQUE: DWRITE_FONT_STYLE = 1;
 pub const DWRITE_FONT_STYLE_ITALIC: DWRITE_FONT_STYLE = 2;
+// DWRITE_FONT_SIMULATIONS: bit flags, None = 0, Bold = 1, Oblique = 2.
+pub const DWRITE_FONT_SIMULATIONS = u32;
+pub const DWRITE_FONT_SIMULATIONS_NONE: DWRITE_FONT_SIMULATIONS = 0;
 
 pub extern "dwrite" fn DWriteCreateFactory(
     factoryType: u32,
@@ -132,7 +134,7 @@ pub const IDWriteLocalizedStrings = extern struct { vtable: *const IDWriteLocali
 /// Slots 0..2 IUnknown, 3 `GetFontFamily` (placeholder), 4 `GetWeight`, 5
 /// `GetStretch`, 6 `GetStyle`, 7 `IsSymbolFont` (placeholder), 8
 /// `GetFaceNames` (placeholder), 9 `GetInformationalStrings` (placeholder),
-/// 10 `GetSimulations` (placeholder), 11 `GetMetrics` (placeholder), 12
+/// 10 `GetSimulations`, 11 `GetMetrics` (placeholder), 12
 /// `HasCharacter` (placeholder), 13 `CreateFontFace`. Nothing after
 /// `CreateFontFace` is declared.
 pub const IDWriteFontVtbl = extern struct {
@@ -146,7 +148,7 @@ pub const IDWriteFontVtbl = extern struct {
     IsSymbolFont: *const anyopaque,
     GetFaceNames: *const anyopaque,
     GetInformationalStrings: *const anyopaque,
-    GetSimulations: *const anyopaque,
+    GetSimulations: *const fn (*IDWriteFont) callconv(.winapi) DWRITE_FONT_SIMULATIONS,
     GetMetrics: *const anyopaque,
     HasCharacter: *const anyopaque,
     CreateFontFace: *const fn (*IDWriteFont, *?*IDWriteFontFace) callconv(.winapi) HRESULT,
